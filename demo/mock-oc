@@ -1,0 +1,172 @@
+#!/bin/bash
+# shellcheck disable=SC2030,SC2031
+#
+# Mock `oc` for the ocs demo. Mock kubeconfig format:
+#   server: http://api.<cluster>.demo:6443
+#   user: <identity>
+#   namespace: <ns>
+#
+kc=${KUBECONFIG:-$HOME/.kube/config}
+args=()
+for a in "$@"; do
+    case $a in
+        --kubeconfig=*) kc=${a#*=} ;;
+        --request-timeout=*) ;;
+        *) args+=("$a") ;;
+    esac
+done
+set -- "${args[@]}"
+
+val() { sed -n "s/^$1: //p" "$kc" 2>/dev/null | head -1; }
+server=$(val server)
+user=$(val user)
+ns=$(val namespace)
+ns=${ns:-default}
+cluster=${server#*://api.}
+cluster=${cluster%%.*}
+
+die() { echo "error: $*" >&2; exit 1; }
+reach() { curl -s -m 2 -o /dev/null "$1/readyz"; }
+need() {
+    [[ -r $kc && -n $server ]] || die "Missing or incomplete configuration info.  Please point to an existing, complete config file."
+    reach "$server" || die "dial tcp: connect: connection refused - is the API server at $server reachable?"
+    [[ -n $user ]] || die "You must be logged in to the server (Unauthorized)"
+}
+
+version() {
+    case $cluster in
+        prod-*) echo 4.18.3 ;; stage-*) echo 4.19.1 ;; test-*) echo 4.19.2 ;;
+        dev-*) echo 4.20.0 ;; lab-*) echo 4.20.1 ;; *) echo 4.17.9 ;;
+    esac
+}
+
+projects() {
+    printf '%s\n' default kube-system openshift-apiserver openshift-console openshift-ingress \
+        openshift-monitoring openshift-gitops
+    case $cluster in
+        prod-* | stage-*) printf '%s\n' payments search listing-api notification media-upload ;;
+        test-* | dev-*) printf '%s\n' payments-dev search-dev sandbox ;;
+        *) printf '%s\n' virt-lab ai-poc ;;
+    esac
+}
+
+nodes() {
+    local m=3 w=3 i
+    case $cluster in prod-*) w=6 ;; test-*) w=2 ;; dev-*) w=0 ;; lab-*) m=1 w=0 ;; esac
+    printf '%-38s %-7s %-22s %-5s %s\n' NAME STATUS ROLES AGE VERSION
+    for ((i = 0; i < m; i++)); do
+        printf '%-38s %-7s %-22s %-5s %s\n' "master-$i.$cluster.demo" Ready \
+            "$( ((w)) && echo control-plane,master || echo control-plane,master,worker)" 214d v1.31.6
+    done
+    for ((i = 0; i < w; i++)); do
+        printf '%-38s %-7s %-22s %-5s %s\n' "worker-$i.$cluster.demo" Ready worker 214d v1.31.6
+    done
+}
+
+pods() {
+    local n=$1 p
+    printf '%-44s %-6s %-8s %-9s %s\n' NAME READY STATUS RESTARTS AGE
+    for p in api web worker; do
+        printf '%-44s %-6s %-8s %-9s %s\n' "$n-$p-7d9f8c6b5-$(printf '%05x' $((RANDOM)))" 1/1 Running 0 3d4h
+    done
+}
+
+case "${1:-} ${2:-}" in
+    "whoami "*)
+        need
+        [[ ${2:-} == --show-server ]] && echo "$server" || echo "$user"
+        ;;
+    "config view")
+        if [[ "$*" == *namespace* ]]; then printf '%s' "$ns"; else cat "$kc"; fi
+        ;;
+    "config set-context")
+        n=''
+        for a; do [[ $a == --namespace=* ]] && n=${a#*=}; done
+        [[ -n $n ]] || die "--namespace required"
+        sed -i "s/^namespace: .*/namespace: $n/" "$kc"
+        echo "Context \"$cluster\" modified."
+        ;;
+    "project "*)
+        need
+        if [[ -n ${2:-} && $2 != -q ]]; then
+            projects | grep -qx "$2" || die "A project named \"$2\" does not exist on \"$server\"."
+            sed -i "s/^namespace: .*/namespace: $2/" "$kc"
+            echo "Now using project \"$2\" on server \"$server\"."
+        elif [[ ${2:-} == -q ]]; then
+            echo "$ns"
+        else
+            echo "Using project \"$ns\" on server \"$server\"."
+        fi
+        ;;
+    "projects "* | "get projects" | "get namespaces" | "get ns")
+        need
+        if [[ "$*" == *jsonpath* || "$*" == *-q* ]]; then projects; else
+            echo "You have access to the following projects and can switch between them with 'oc project <projectname>':"
+            echo
+            projects | while read -r p; do [[ $p == "$ns" ]] && echo "  * $p" || echo "    $p"; done
+        fi
+        ;;
+    "get nodes" | "get node")
+        need; nodes ;;
+    "get pods" | "get pod" | "get po")
+        need
+        n=$ns
+        for ((i = 1; i <= $#; i++)); do
+            [[ ${!i} == -n ]] && { j=$((i + 1)); n=${!j}; }
+            [[ ${!i} == -A ]] && n=payments
+        done
+        pods "$n"
+        ;;
+    "get co" | "get clusteroperators")
+        need
+        printf '%-34s %-8s %-9s %-11s %-9s %s\n' NAME VERSION AVAILABLE PROGRESSING DEGRADED SINCE
+        for o in authentication console dns etcd image-registry ingress kube-apiserver machine-config monitoring network; do
+            printf '%-34s %-8s %-9s %-11s %-9s %s\n' "$o" "$(version)" True False False 12d
+        done
+        ;;
+    "get clusterversion")
+        need
+        if [[ "$*" == *jsonpath* ]]; then printf '%s' "$(version)"; else
+            printf '%-9s %-8s %-9s %-11s %-6s %s\n' NAME VERSION AVAILABLE PROGRESSING SINCE STATUS
+            printf '%-9s %-8s %-9s %-11s %-6s %s\n' version "$(version)" True False 12d "Cluster version is $(version)"
+        fi
+        ;;
+    "login "*)
+        srv='' u='' p='' tok=''
+        shift
+        while (($#)); do
+            case $1 in
+                --server=*) srv=${1#*=} ;; --server | -s) srv=$2; shift ;;
+                -u | --username) u=$2; shift ;; --username=*) u=${1#*=} ;;
+                -p | --password) p=$2; shift ;; --password=*) p=${1#*=} ;;
+                --token=*) tok=${1#*=} ;; --token) tok=$2; shift ;;
+                http*) srv=$1 ;;
+            esac
+            shift
+        done
+        srv=${srv:-$server}
+        [[ -n $srv ]] || die "server required"
+        reach "$srv" || die "dial tcp: connect: connection refused - $srv"
+        if [[ -n $tok ]]; then
+            u="token-user-${tok:0:6}"
+        else
+            [[ -n $u ]] || read -r -p "Username: " u
+            [[ -n $p ]] || { read -r -s -p "Password: " p; echo; }
+            [[ -n $u && -n $p ]] || die "Login failed (401 Unauthorized)"
+        fi
+        mkdir -p "$(dirname "$kc")"
+        printf '# mock kubeconfig\nserver: %s\nuser: %s\nnamespace: default\n' "$srv" "$u" >"$kc"
+        echo "Login successful."
+        echo
+        echo "You have access to $(cluster=${srv#*://api.}; cluster=${cluster%%.*}; projects | wc -l) projects, the list has been suppressed. You can list all projects with 'oc projects'"
+        echo
+        echo "Using project \"default\"."
+        ;;
+    "logout"*)
+        sed -i "s/^user: .*/user: /" "$kc"; echo "Logged \"$user\" out on \"$server\"" ;;
+    "version"*)
+        echo "Client Version: 4.19.0 (mock)"
+        [[ -n $server ]] && reach "$server" && echo "Server Version: $(version)" ;;
+    *)
+        echo "mock oc: '$*' is not simulated in this demo (cluster=$cluster ns=$ns)" ;;
+esac

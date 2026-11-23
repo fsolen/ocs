@@ -1,0 +1,23 @@
+# ocs cluster definitions
+#
+# name | env | api | kubeconfig | description
+#
+#   name        unique id, used as `ocs <name>` (letters, digits, . _ -)
+#   env         prod / stage / test / dev / lab ...  (prod => red badge + confirmation)
+#   api         https://api.<cluster>.<domain>:6443
+#   kubeconfig  path to a static kubeconfig (e.g. installer auth/kubeconfig; ~ allowed)
+#               or "login" => per-person token kept by `ocs login`
+#   description free text
+#
+# /etc/ocs/clusters.conf is loaded first, ~/.config/ocs/clusters.conf overrides by name.
+
+# Clusters installed with the shared `kni` user: installer kubeconfig per cluster dir
+# prod-ist  | prod  | https://api.prod-ist.example.com:6443  | /home/kni/clusters/prod-ist/auth/kubeconfig  | Production Istanbul
+# prod-ank  | prod  | https://api.prod-ank.example.com:6443  | /home/kni/clusters/prod-ank/auth/kubeconfig  | Production Ankara
+# stage-01  | stage | https://api.stage-01.example.com:6443  | /home/kni/clusters/stage-01/auth/kubeconfig  | Staging
+
+# Clusters whose Linux user is named after the cluster
+# lab-sno   | lab   | https://api.lab-sno.example.com:6443   | /home/lab-sno/auth/kubeconfig                | SNO lab
+
+# Personal login (OAuth / LDAP token), stored per person under ~/.local/state/ocs/kubeconfigs/<owner>/
+# dev-01    | dev   | https://api.dev-01.example.com:6443    | login                                        | Dev cluster
