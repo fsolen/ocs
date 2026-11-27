@@ -36,7 +36,7 @@ _OCS_SELF=$(readlink -f -- "${BASH_SOURCE[0]}" 2>/dev/null || printf '%s' "${BAS
 : "${OCS_TIMEOUT:=3}"        # seconds for API / whoami checks
 : "${OCS_LOGIN_ARGS:=}"      # extra args for `oc login`
 : "${OCS_LOGIN_INSECURE:=1}" # oc login --insecure-skip-tls-verify (no certificate question, straight to password)
-: "${OCS_LOGIN_USER:=}"      # default username for `ocs login` when -u is not given
+: "${OCS_LOGIN_USER:=}"      # default answer for the `ocs login` username prompt
 : "${OCS_LOGOUT_ON_EXIT:=1}" # revoke this session's login tokens on the server when the session ends
 : "${OCS_PROMPT_USER:=1}"    # show the authenticated user in the prompt badge
 
@@ -455,7 +455,7 @@ _ocs_summary() {
         else
             printf '   ns %s%s%s · ' "$_oc_c" "$_OCS_NS" "$_oc_0" >&2
             printf '%snot authenticated or unreachable%s' "$_oc_y" "$_oc_0" >&2
-            printf ' → ocs login %s -u <user>' "${_OCS_N[i]}" >&2
+            [[ -z ${_OCS_K[i]} ]] && printf ' → ocs login %s' "${_OCS_N[i]}" >&2
             printf '\n' >&2
         fi
     else
@@ -491,32 +491,30 @@ _ocs_off() {
 
 # ------------------------------------------------------------------ login ---
 
-_ocs_login() { # [cluster] [-u user] [oc login args...]
-    local i name api dest tmp a who have_user=0
+_ocs_login() { # [cluster]
+    local i name api dest tmp who
+    (($# <= 1)) && [[ ${1:-} != -* ]] || { _ocs_err "usage: ocs login [cluster]"; return 2; }
     _ocs_load || return 1
-    if [[ -n ${1:-} && $1 != -* ]]; then
+    if [[ -n ${1:-} ]]; then
         _ocs_resolve "$1" || return 1
-        shift
     elif [[ -n ${OCS_CLUSTER:-} ]] && _ocs_find "$OCS_CLUSTER"; then
         :
     else
         _ocs_pick_cluster "" || return 1
     fi
     i=$REPLY name=${_OCS_N[$REPLY]} api=${_OCS_A[$REPLY]}
-    [[ ${1:-} == -- ]] && shift
+    if [[ -n ${_OCS_K[i]} ]]; then
+        _ocs_err "$name uses a static kubeconfig (${_OCS_K[i]}); set its kubeconfig column to 'login' to use ocs login"
+        return 1
+    fi
     command -v oc >/dev/null 2>&1 || { _ocs_err "oc not found in PATH"; return 1; }
 
     local -a args=(--server="$api")
     [[ $OCS_LOGIN_INSECURE == 1 ]] && args+=(--insecure-skip-tls-verify=true)
-    for a; do
-        case $a in -u | --username | --username=* | --token | --token=*) have_user=1 ;; esac
-    done
-    if ((!have_user)); then
-        _ocs_ask "  Username for $name${OCS_LOGIN_USER:+ [$OCS_LOGIN_USER]}: "
-        REPLY=${REPLY:-$OCS_LOGIN_USER}
-        [[ -n $REPLY ]] || { _ocs_info "cancelled"; return 1; }
-        args+=(-u "$REPLY")
-    fi
+    _ocs_ask "  Username for $name${OCS_LOGIN_USER:+ [$OCS_LOGIN_USER]}: "
+    REPLY=${REPLY:-$OCS_LOGIN_USER}
+    [[ -n $REPLY ]] || { _ocs_info "cancelled"; return 1; }
+    args+=(-u "$REPLY")
 
     _ocs_creds_kc "$name"; dest=$REPLY
     tmp="${dest%/*}/.$name.$$.tmp"
@@ -527,7 +525,7 @@ _ocs_login() { # [cluster] [-u user] [oc login args...]
     if ! (
         umask 077
         { : </dev/tty; } 2>/dev/null && exec </dev/tty
-        KUBECONFIG=$tmp oc login "${args[@]}" $OCS_LOGIN_ARGS "$@"
+        KUBECONFIG=$tmp oc login "${args[@]}" $OCS_LOGIN_ARGS
     ); then
         rm -f -- "$tmp"
         _ocs_err "login failed"
@@ -791,9 +789,8 @@ _ocs_template() {
 #   env         prod / stage / test / dev / lab ...  (prod => red badge + confirmation)
 #   api         https://api.<cluster>.<domain>:6443
 #   kubeconfig  path to a static kubeconfig (e.g. installer auth/kubeconfig; ~ allowed)
-#               or "login" => no static credentials, use `ocs login <name> -u <user>`
-#               (any cluster accepts `ocs login`; the login wins over the static kubeconfig
-#               and lives only in the current terminal session)
+#               or "login" => no static credentials: switching or `ocs login` asks
+#               username + password; the login lives only in the current terminal session
 #   description free text
 #
 # /etc/ocs/clusters.conf is loaded first, ~/.config/ocs/clusters.conf overrides by name.
@@ -826,7 +823,7 @@ ${b}${c}⎈ ocs${z} ${d}v$OCS_VERSION — OpenShift Cluster Switcher${z}
   ${b}ocs status${z}                API health, identity and version of all clusters (parallel)
   ${b}ocs current${z}               show active cluster, user, namespace
   ${b}ocs ns${z} [namespace]        switch namespace (picker if omitted)
-  ${b}ocs login${z} [name] [-u user] oc login (no TLS question), only for this session
+  ${b}ocs login${z} [name]          login to a "login" cluster (asks username/password), this session only
   ${b}ocs logout${z} [name | -a]    log out (token revoked) of one / all clusters
   ${b}ocs run${z} <name> -- cmd     run one command against a cluster without switching
   ${b}ocs each${z} [-e env] [-m glob] [-y] -- cmd

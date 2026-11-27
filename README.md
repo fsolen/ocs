@@ -57,7 +57,7 @@ dev-01     | dev   | https://api.dev-01.example.com:6443    | login             
 
 - **kubeconfig = dosya yolu**: statik kubeconfig (ör. installer'ın `auth/kubeconfig` dosyası). `~` desteklenir.
 - **kubeconfig = `login`** (veya boş): statik kimlik yoktur. Bu cluster'a geçince doğrudan kullanıcı adı, ardından şifre sorulur.
-- Her cluster'da `ocs login` kullanılabilir. Oturumdaki login, statik kubeconfig'e göre önceliklidir; `ocs logout` sonrasında statik kubeconfig'e geri dönülür.
+- `ocs login` yalnızca `login` tanımlı cluster'larda çalışır; statik kubeconfig'li cluster'lar o dosyayı kullanır.
 - Arama ve eşleşme yalnızca **cluster adına** göre yapılır; açıklama alanı aranmaz.
 - **env** rengi ve prod korumasını belirler: `prod*`, `prd*` ve `live` prod sayılır.
 
@@ -74,8 +74,8 @@ ocs ls                   # cluster listesi ve credential durumu
 ocs status               # tüm cluster'ların paralel kontrolü: /readyz, oc whoami, OCP versiyonu
 ocs current              # aktif cluster, kullanıcı, namespace, KUBECONFIG
 ocs select stage         # geçişin uzun hâli (alias: use)
-ocs login dev-01 -u fatih.solen   # oc login: sertifika sorusu yok, doğrudan şifre sorar; sadece bu terminal
-ocs login -u fatih.solen          # aktif cluster'a login (-u verilmezse kullanıcı adı sorulur)
+ocs login dev-01         # kullanıcı adı ve şifre sorar (sertifika sorusu yok); sadece bu terminal
+ocs login                # aktif cluster'a (yoksa seçiciden seçilene) login
 ocs logout dev-01        # token'ı sunucuda iptal eder ve siler (ocs logout -a: bu oturumdaki tüm login'ler)
 ocs run prod-ist -- oc get nodes            # geçiş yapmadan tek komut çalıştır
 ocs each -e prod -- oc get clusterversion   # birden fazla cluster'da komut çalıştır (-m 'glob', -y)
@@ -103,7 +103,7 @@ Tab tamamlama komutlar ve cluster isimleri için çalışır. `ocs.sh` doğrudan
 | `OCS_FZF` | `auto` | `0` ile fzf kullanımını kapat |
 | `OCS_TIMEOUT` | `3` | API kontrolleri için saniye cinsinden zaman aşımı |
 | `OCS_LOGIN_INSECURE` | `1` | `oc login --insecure-skip-tls-verify`: sertifika sorusu sorulmaz |
-| `OCS_LOGIN_USER` | | Kullanıcı adı sorusunda varsayılan değer |
+| `OCS_LOGIN_USER` | | Kullanıcı adı sorusunda varsayılan değer (Enter ile kabul edilir) |
 | `OCS_LOGOUT_ON_EXIT` | `1` | Oturum kapanınca login token'larını sunucuda iptal et |
 | `OCS_PROMPT_USER` | `1` | Prompt rozetinde oturum açmış kullanıcıyı göster |
 | `OCS_LOGIN_ARGS` | | `oc login` için ek argümanlar |

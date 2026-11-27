@@ -46,7 +46,7 @@ cat <<'MOTD'
     ocs                 pick a cluster (type to filter, arrows, enter, esc)
     ocs stage           direct switch (prefix match)      ocs -      previous cluster
     ocs ls / status     list / parallel health check       ocs ns     namespace picker
-    ocs login dev -u fatih.solen   login, this terminal only (any password)
+    ocs dev / ocs login dev        asks username + password (any), this terminal only
     ocs logout dev-01 / ocs logout -a                      ocs off    deselect
     ocs each -e prod -- oc get nodes                       ocs run test-01 -- oc get co
     oc get nodes / pods / co / clusterversion / projects   (mock oc)
