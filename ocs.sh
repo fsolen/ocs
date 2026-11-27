@@ -17,9 +17,11 @@ if [ -z "${BASH_VERSION:-}" ] || [ "${BASH_VERSINFO[0]}" -lt 4 ]; then
     return 1 2>/dev/null || exit 1
 fi
 
-OCS_VERSION="1.1.0"
+OCS_VERSION="1.2.0"
 _OCS_WARNED=${_OCS_WARNED:-}
 _OCS_SELF=$(readlink -f -- "${BASH_SOURCE[0]}" 2>/dev/null || printf '%s' "${BASH_SOURCE[0]}")
+_ocs_mtime() { stat -c %Y -- "$1" 2>/dev/null || stat -f %m -- "$1" 2>/dev/null; }
+_OCS_SELF_MTIME=$(_ocs_mtime "$_OCS_SELF")
 
 : "${OCS_SYSTEM_CONFIG:=/etc/ocs/clusters.conf}"
 : "${OCS_USER_CONFIG:=${XDG_CONFIG_HOME:-$HOME/.config}/ocs/clusters.conf}"
@@ -856,13 +858,30 @@ ${b}${c}⎈ ocs${z} ${d}v$OCS_VERSION — OpenShift Cluster Switcher${z}
   ${b}ocs shell${z} [name]          subshell bound to a cluster (exit to return)
   ${b}ocs off${z}                   deselect cluster in this shell
   ${b}ocs edit${z} [-s]             edit user (or -s system) config
+  ${b}ocs reload${z}                reload ocs in this shell (automatic after an update)
 
   ${d}config : $OCS_SYSTEM_CONFIG, $OCS_USER_CONFIG
   state  : $OCS_STATE_DIR   session: $OCS_RUNTIME_DIR/${OCS_SESSION:-<pid>}${z}
 EOF
 }
 
+# Re-source the library in this shell (picks up a newer install without opening a new shell).
+_ocs_reload() {
+    local f=${1:-$_OCS_SELF} old=$OCS_VERSION
+    [[ -r $f ]] || { _ocs_err "cannot read $f"; return 1; }
+    _OCS_RELOADING=1
+    # shellcheck source=/dev/null
+    . "$f"
+    _OCS_RELOADING=''
+    _ocs_colors
+    if [[ $old != "$OCS_VERSION" ]]; then _ocs_ok "ocs updated: v$old → v$OCS_VERSION"; else _ocs_ok "ocs reloaded (v$OCS_VERSION)"; fi
+}
+
 ocs() {
+    if [[ -z ${_OCS_RELOADING:-} && -r $_OCS_SELF && $(_ocs_mtime "$_OCS_SELF") != "${_OCS_SELF_MTIME:-}" ]]; then
+        _ocs_colors
+        _ocs_reload && { ocs "$@"; return; }
+    fi
     _ocs_colors
     _ocs_owner
     _ocs_session
@@ -884,7 +903,8 @@ ocs() {
         off | reset | unset) _ocs_off ;;
         edit | config) _ocs_edit "$@" ;;
         help | -h | --help) _ocs_help ;;
-        version | -v | --version) echo "ocs $OCS_VERSION" ;;
+        version | -v | --version) echo "ocs $OCS_VERSION ($_OCS_SELF)" ;;
+        reload) _ocs_reload ;;
         -*) _ocs_err "unknown option $cmd"; _ocs_help; return 2 ;;
         *) _ocs_select "$cmd" ;;
     esac
@@ -912,7 +932,7 @@ _ocs_prompt_hook() {
 
 _ocs_complete() {
     local cur=${COMP_WORDS[COMP_CWORD]} prev=${COMP_WORDS[COMP_CWORD - 1]}
-    local cmds='select ls status current ns login logout run each shell off edit help'
+    local cmds='select ls status current ns login logout run each shell off edit reload version help'
     _ocs_load quiet 2>/dev/null
     if ((COMP_CWORD == 1)); then
         mapfile -t COMPREPLY < <(compgen -W "$cmds ${_OCS_N[*]}" -- "$cur")

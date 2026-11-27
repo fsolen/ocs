@@ -43,6 +43,21 @@ sudo ./install.sh -s        # /usr/local/share/ocs, /etc/profile.d/ocs.sh, /etc/
 
 Ardından yeni bir terminal açın (veya `source /usr/local/share/ocs/ocs.sh`) ve `ocs edit` çalıştırın.
 
+### Güncelleme
+
+`git pull` sonrasında aynı komutu (`sudo ./install.sh -s` veya `./install.sh`) tekrar çalıştırın. Installer
+config dosyaları (`/etc/ocs/clusters.conf`, `~/.config/ocs/clusters.conf`) dışındaki her şeyi yeniden kurar ve onarır:
+
+- kütüphane, `ocs` komutu (symlink) ve shell hook'u (tek satır olacak şekilde) yeniden yazılır,
+- bash sürümü kontrol edilir (≥ 4),
+- sistem kurulumunda, kullanıcıların eski `~/.local/share/ocs` kopyaları sistem kütüphanesine yönlendirilir
+  (aksi halde `~/.bashrc` eski kopyayı yükler ve `ocs` eski sürüm gibi davranır),
+- eski sürümlerin kalıcı token dizini (`~/.local/state/ocs/kubeconfigs`) silinir.
+
+Açık shell'ler (v1.2+) dosyanın değiştiğini fark eder ve bir sonraki `ocs` komutunda kendini yeniden yükler
+(`✓ ocs updated: vX → vY`). Daha eski bir sürüm yüklü shell'lerde bir kez `source /usr/local/share/ocs/ocs.sh`
+(ya da `ocs reload`) gerekir. Hangi dosyanın kullanıldığını `ocs version` gösterir.
+
 ## Cluster tanımları
 
 `/etc/ocs/clusters.conf` önce, `~/.config/ocs/clusters.conf` sonra okunur. Aynı isimdeki tanımı kullanıcı dosyası ezer.
@@ -82,6 +97,7 @@ ocs each -e prod -- oc get clusterversion   # birden fazla cluster'da komut çal
 ocs shell stage-01       # cluster'a bağlı alt kabuk aç (exit ile geri dön)
 ocs off                  # bu kabukta cluster seçimini kaldır
 ocs edit [-s]            # kullanıcı (-s: sistem) config'ini düzenle
+ocs version / reload     # yüklü sürüm ve dosya yolu / bu shell'de yeniden yükle
 ```
 
 Tab tamamlama komutlar ve cluster isimleri için çalışır. `ocs.sh` doğrudan çalıştırılırsa
