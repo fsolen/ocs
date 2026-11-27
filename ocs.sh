@@ -17,7 +17,7 @@ if [ -z "${BASH_VERSION:-}" ] || [ "${BASH_VERSINFO[0]}" -lt 4 ]; then
     return 1 2>/dev/null || exit 1
 fi
 
-OCS_VERSION="1.0.0"
+OCS_VERSION="1.1.0"
 _OCS_WARNED=${_OCS_WARNED:-}
 _OCS_SELF=$(readlink -f -- "${BASH_SOURCE[0]}" 2>/dev/null || printf '%s' "${BASH_SOURCE[0]}")
 
@@ -34,7 +34,11 @@ _OCS_SELF=$(readlink -f -- "${BASH_SOURCE[0]}" 2>/dev/null || printf '%s' "${BAS
 : "${OCS_AUDIT:=1}"          # log switches/logins to audit.log and syslog
 : "${OCS_FZF:=auto}"         # auto | 1 | 0
 : "${OCS_TIMEOUT:=3}"        # seconds for API / whoami checks
-: "${OCS_LOGIN_ARGS:=}"      # extra args for `oc login`, e.g. --insecure-skip-tls-verify
+: "${OCS_LOGIN_ARGS:=}"      # extra args for `oc login`
+: "${OCS_LOGIN_INSECURE:=1}" # oc login --insecure-skip-tls-verify (no certificate question, straight to password)
+: "${OCS_LOGIN_USER:=}"      # default username for `ocs login` when -u is not given
+: "${OCS_LOGOUT_ON_EXIT:=1}" # revoke this session's login tokens on the server when the session ends
+: "${OCS_PROMPT_USER:=1}"    # show the authenticated user in the prompt badge
 
 # ---------------------------------------------------------------- helpers ---
 
@@ -117,7 +121,7 @@ _ocs_badge() { # env [width]
 #
 # name | env | api | kubeconfig | description
 #   kubeconfig: path to a static kubeconfig (e.g. installer auth/kubeconfig),
-#               or empty / "login" => per-person token file managed by `ocs login`
+#               or empty / "login" => no static credentials, `ocs login` (per terminal session)
 
 _ocs_load() {
     local quiet=${1:-} f line name env api kc desc i idx
@@ -175,10 +179,39 @@ _ocs_find() {
     return 2
 }
 
-_ocs_login_kc() { REPLY="$OCS_STATE_DIR/kubeconfigs/$_OCS_OWNER/$1.kubeconfig"; }
+# A login session belongs to one terminal: the shell that started it plus its child shells
+# (`ocs shell`). A new SSH connection, tmux pane or `su -` gets a fresh session, even for the
+# same Linux user, so `ocs login` identities are never shared between sessions.
+_ocs_session() {
+    local t
+    t=$(tty 2>/dev/null) || t=none
+    if [[ ! ${OCS_SESSION:-} =~ ^[0-9]+$ || ${OCS_SESSION_TTY:-} != "$t" ]] || ! kill -0 "$OCS_SESSION" 2>/dev/null; then
+        export OCS_SESSION=${BASHPID:-$$} OCS_SESSION_TTY=$t
+    fi
+}
 
+_ocs_creds_kc() { REPLY="$OCS_RUNTIME_DIR/${OCS_SESSION:-${BASHPID:-$$}}/creds/$1.kubeconfig"; }
+
+# Credential source for a cluster: this session's login > static kubeconfig > none.
+# -> REPLY path, _OCS_SRC login|static|none
 _ocs_src_kc() {
-    if [[ -n ${_OCS_K[$1]} ]]; then REPLY=${_OCS_K[$1]}; else _ocs_login_kc "${_OCS_N[$1]}"; fi
+    _ocs_creds_kc "${_OCS_N[$1]}"
+    if [[ -r $REPLY ]]; then
+        _OCS_SRC=login
+    elif [[ -n ${_OCS_K[$1]} ]]; then
+        REPLY=${_OCS_K[$1]} _OCS_SRC=static
+    else
+        _OCS_SRC=none
+    fi
+}
+
+# exact/prefix/substring match on the cluster name; picker (pre-filtered) when ambiguous
+_ocs_resolve() {
+    local rc
+    _ocs_find "$1"; rc=$?
+    ((rc == 0)) && return 0
+    ((rc == 1)) && { _ocs_err "no cluster named like '$1' (ocs ls)"; return 1; }
+    _ocs_pick_cluster "$1"
 }
 
 _ocs_widths() {
@@ -192,16 +225,17 @@ _ocs_widths() {
     done
 }
 
-_ocs_line() { # index [extra-column] -> REPLY
-    local i=$1 extra=${2:-} mark='  ' host badge
+_ocs_line() { # index [extra-column] -> REPLY, plus _L_PRE / _L_NAME / _L_POST for the picker
+    local i=$1 extra=${2:-} mark='  ' host
     if [[ ${_OCS_N[i]} == "${OCS_CLUSTER:-}" ]]; then
         if [[ -n $_oc_0 ]]; then mark="${_oc_g}●${_oc_0} "; else mark='* '; fi
     fi
     host=${_OCS_A[i]#*://}; host=${host%%/*}
-    _ocs_badge "${_OCS_E[i]}" "$_OCS_EW"; badge=$REPLY
-    printf -v REPLY '%s%s %s%-*s%s  %s%-*s%s  %s%s' \
-        "$mark" "$badge" "$_oc_b" "$_OCS_NW" "${_OCS_N[i]}" "$_oc_0" \
-        "$_oc_d" "$_OCS_HW" "$host" "$_oc_0" "${extra:+$extra  }" "${_OCS_D[i]}"
+    _ocs_badge "${_OCS_E[i]}" "$_OCS_EW"
+    _L_PRE="$mark$REPLY"
+    printf -v _L_NAME '%s%-*s%s' "$_oc_b" "$_OCS_NW" "${_OCS_N[i]}" "$_oc_0"
+    printf -v _L_POST ' %s%-*s%s  %s%s' "$_oc_d" "$_OCS_HW" "$host" "$_oc_0" "${extra:+$extra  }" "${_OCS_D[i]}"
+    REPLY="$_L_PRE $_L_NAME $_L_POST"
 }
 
 # ----------------------------------------------------------------- picker ---
@@ -211,12 +245,14 @@ _ocs_want_fzf() {
     command -v fzf >/dev/null 2>&1
 }
 
-# _ocs_pick TITLE QUERY CURRENT_KEY PREVIEW ITEM...   (ITEM = "key<TAB>display[<TAB>extra...]")
+# _ocs_pick TITLE QUERY CURRENT_KEY PREVIEW ITEM...
+#   ITEM = "key<TAB>prefix<TAB>name<TAB>suffix[<TAB>extra...]"; only <name> is searched.
 _ocs_pick() {
     local title=$1 query=$2 cur=$3 preview=$4
     shift 4
     if _ocs_want_fzf; then
-        local -a opts=(--ansi --delimiter=$'\t' --with-nth=2 --height=60% --min-height=12
+        # shellcheck disable=SC2054
+        local -a opts=(--ansi --delimiter=$'\t' --with-nth=2,3,4 --nth=2 --tabstop=1 --height=60% --min-height=12
             --layout=reverse --border=rounded --info=inline --prompt="⎈ $title ❯ "
             --query="$query" --header='enter: select · esc: cancel')
         # shellcheck disable=SC2054
@@ -233,17 +269,20 @@ _ocs_menu() {
     local title=$1 query=$2 cur=$3
     shift 3
     local -a keys=() disp=() low=() vis=() pos=() terms=()
-    local it d k rest i j n t p ok rows list out saved
+    local it r pre nm post k rest i j n t p ok rows list out saved
     local pat=$'\e''\[*([0-9;])m' eg=0 sel=0 top=0 first=1 rc=1
 
     shopt -q extglob && eg=1
     shopt -s extglob
     for it in "$@"; do
         keys+=("${it%%$'\t'*}")
-        d=${it#*$'\t'}; d=${d%%$'\t'*}
-        disp+=("$d")
-        d=${d//$pat/}
-        low+=("${d,,}")
+        r=${it#*$'\t'}
+        pre=${r%%$'\t'*}; r=${r#*$'\t'}
+        nm=${r%%$'\t'*};  r=${r#*$'\t'}
+        post=${r%%$'\t'*}
+        disp+=("${pre:+$pre }$nm${post:+ $post}")
+        nm=${nm//$pat/}
+        low+=("${nm,,}")
     done
     ((eg)) || shopt -u extglob
 
@@ -258,7 +297,7 @@ _ocs_menu() {
             ok=1
             for t in "${terms[@]}"; do [[ ${low[i]} == *"$t"* ]] || { ok=0; break; }; done
             ((ok)) || continue
-            # rank by how early the first term appears (name/env before description)
+            # prefix matches first
             p=0
             [[ -n ${terms[0]:-} ]] && { t=${low[i]%%"${terms[0]}"*}; p=${#t}; }
             for ((j = ${#vis[@]}; j > 0 && pos[j - 1] > p; j--)); do
@@ -332,12 +371,13 @@ _ocs_pick_cluster() { # query -> REPLY index
     local i items=() preview=''
     _ocs_widths
     for i in "${!_OCS_N[@]}"; do
-        _ocs_src_kc "$i"; local kc=$REPLY
+        _ocs_src_kc "$i"; local kc="$_OCS_SRC $REPLY"
+        [[ $_OCS_SRC == none ]] && kc='none (ocs login)'
         _ocs_line "$i"
-        items+=("$i"$'\t'"$REPLY"$'\t'"${_OCS_A[i]}"$'\t'"$kc")
+        items+=("$i"$'\t'"$_L_PRE"$'\t'"$_L_NAME"$'\t'"$_L_POST"$'\t'"${_OCS_A[i]}"$'\t'"$kc")
     done
-    preview='printf "API        : %s\nKubeconfig : %s\nreadyz     : " {3} {4}; '
-    preview+='curl -sk -m 2 {3}/readyz 2>/dev/null || echo unreachable'
+    preview='printf "API         : %s\nCredentials : %s\nreadyz      : " {5} {6}; '
+    preview+='curl -sk -m 2 {5}/readyz 2>/dev/null || echo unreachable'
     local cur=''
     [[ -n ${OCS_CLUSTER:-} ]] && _ocs_find "$OCS_CLUSTER" && cur=$REPLY
     _ocs_pick "clusters" "$1" "$cur" "$preview" "${items[@]}"
@@ -347,20 +387,8 @@ _ocs_pick_cluster() { # query -> REPLY index
 
 _ocs_use() { # index [noconfirm]
     local i=$1 noconfirm=${2:-} name=${_OCS_N[$1]} env=${_OCS_E[$1]} api=${_OCS_A[$1]}
-    local src kc sd
-    _ocs_src_kc "$i"; src=$REPLY
-
-    if [[ ! -r $src ]]; then
-        if [[ -n ${_OCS_K[i]} ]]; then
-            _ocs_err "kubeconfig not readable for $name: $src"
-            return 1
-        fi
-        _ocs_warn "no credentials yet for $name (login-mode cluster)"
-        _ocs_ask "  Login now? [Y/n] "
-        [[ ${REPLY,,} == n* ]] && return 1
-        _ocs_login "$name"
-        return
-    fi
+    local src srct kc sd
+    _ocs_src_kc "$i"; src=$REPLY srct=$_OCS_SRC
 
     if [[ -z $noconfirm && $OCS_CONFIRM_PROD == 1 && $name != "${OCS_CLUSTER:-}" ]] && _ocs_is_prod "$env"; then
         _ocs_badge "$env"
@@ -369,11 +397,24 @@ _ocs_use() { # index [noconfirm]
         [[ ${REPLY,,} == y* ]] || { _ocs_info "cancelled"; return 1; }
     fi
 
+    if [[ $srct == none ]]; then
+        # login-mode cluster: go straight to the username prompt
+        _ocs_login "$name"
+        return
+    fi
+    if [[ ! -r $src ]]; then
+        _ocs_warn "kubeconfig not readable for $name: $src"
+        _ocs_ask "  Login now? [Y/n] "
+        [[ ${REPLY,,} == n* ]] && return 1
+        _ocs_login "$name"
+        return
+    fi
+
     kc=$src
     if [[ $OCS_ISOLATE == 1 ]]; then
         _ocs_sid; sd=$REPLY
         _ocs_mkdir "$sd" || return 1
-        kc="$sd/$name.kubeconfig"
+        kc="$sd/$name.$srct.kubeconfig"
         if [[ ! -s $kc || $src -nt $kc ]]; then
             (umask 077 && cp -f -- "$src" "$kc") || return 1
         fi
@@ -408,28 +449,28 @@ _ocs_summary() {
     _ocs_ns_refresh
     if [[ $OCS_VERIFY == 1 ]] && command -v oc >/dev/null 2>&1; then
         who=$(oc whoami --request-timeout="${OCS_TIMEOUT}s" 2>/dev/null)
+        export OCS_WHO=$who
         if [[ -n $who ]]; then
             printf '   user %s%s%s · ns %s%s%s\n' "$_oc_g" "$who" "$_oc_0" "$_oc_c" "$_OCS_NS" "$_oc_0" >&2
         else
             printf '   ns %s%s%s · ' "$_oc_c" "$_OCS_NS" "$_oc_0" >&2
             printf '%snot authenticated or unreachable%s' "$_oc_y" "$_oc_0" >&2
-            [[ -z ${_OCS_K[i]} ]] && printf ' → ocs login %s' "${_OCS_N[i]}" >&2
+            printf ' → ocs login %s -u <user>' "${_OCS_N[i]}" >&2
             printf '\n' >&2
         fi
     else
+        export OCS_WHO=''
         printf '   ns %s%s%s\n' "$_oc_c" "$_OCS_NS" "$_oc_0" >&2
     fi
 }
 
 _ocs_select() { # [query]
-    local q=${1:-} rc
     _ocs_load || return 1
-    if [[ -n $q ]]; then
-        _ocs_find "$q"; rc=$?
-        if ((rc == 0)); then _ocs_use "$REPLY"; return; fi
-        if ((rc == 1)); then _ocs_err "no cluster matches '$q'"; return 1; fi
+    if [[ -n ${1:-} ]]; then
+        _ocs_resolve "$1" || return 1
+    else
+        _ocs_pick_cluster "" || return 1
     fi
-    _ocs_pick_cluster "$q" || return 1
     _ocs_use "$REPLY"
 }
 
@@ -442,7 +483,7 @@ _ocs_prev() {
 
 _ocs_off() {
     [[ -n ${OCS_CLUSTER:-} ]] && OCS_PREV=$OCS_CLUSTER
-    unset OCS_CLUSTER OCS_ENV OCS_API
+    unset OCS_CLUSTER OCS_ENV OCS_API OCS_WHO
     if [[ $OCS_GUARD == 1 ]]; then export KUBECONFIG=/dev/null; else unset KUBECONFIG; fi
     _OCS_PS1=''
     _ocs_ok "no cluster selected"
@@ -450,11 +491,11 @@ _ocs_off() {
 
 # ------------------------------------------------------------------ login ---
 
-_ocs_login() { # [name] [--] [oc login args...]
-    local i name api dest
+_ocs_login() { # [cluster] [-u user] [oc login args...]
+    local i name api dest tmp a who have_user=0
     _ocs_load || return 1
     if [[ -n ${1:-} && $1 != -* ]]; then
-        _ocs_find "$1" || { _ocs_err "no unique cluster matches '$1'"; return 1; }
+        _ocs_resolve "$1" || return 1
         shift
     elif [[ -n ${OCS_CLUSTER:-} ]] && _ocs_find "$OCS_CLUSTER"; then
         :
@@ -463,27 +504,76 @@ _ocs_login() { # [name] [--] [oc login args...]
     fi
     i=$REPLY name=${_OCS_N[$REPLY]} api=${_OCS_A[$REPLY]}
     [[ ${1:-} == -- ]] && shift
-
-    if [[ -n ${_OCS_K[i]} ]]; then
-        _ocs_err "$name uses a static kubeconfig (${_OCS_K[i]}); set its kubeconfig column to 'login' to use oc login"
-        return 1
-    fi
     command -v oc >/dev/null 2>&1 || { _ocs_err "oc not found in PATH"; return 1; }
 
-    _ocs_login_kc "$name"; dest=$REPLY
+    local -a args=(--server="$api")
+    [[ $OCS_LOGIN_INSECURE == 1 ]] && args+=(--insecure-skip-tls-verify=true)
+    for a; do
+        case $a in -u | --username | --username=* | --token | --token=*) have_user=1 ;; esac
+    done
+    if ((!have_user)); then
+        _ocs_ask "  Username for $name${OCS_LOGIN_USER:+ [$OCS_LOGIN_USER]}: "
+        REPLY=${REPLY:-$OCS_LOGIN_USER}
+        [[ -n $REPLY ]] || { _ocs_info "cancelled"; return 1; }
+        args+=(-u "$REPLY")
+    fi
+
+    _ocs_creds_kc "$name"; dest=$REPLY
+    tmp="${dest%/*}/.$name.$$.tmp"
     _ocs_mkdir "${dest%/*}" || return 1
-    _ocs_info "oc login → $api  (credentials: $dest)"
+    rm -f -- "$tmp"
+    _ocs_info "oc login → $api  (only for this terminal session)"
     # shellcheck disable=SC2086
     if ! (
         umask 077
         { : </dev/tty; } 2>/dev/null && exec </dev/tty
-        KUBECONFIG=$dest oc login --server="$api" $OCS_LOGIN_ARGS "$@"
+        KUBECONFIG=$tmp oc login "${args[@]}" $OCS_LOGIN_ARGS "$@"
     ); then
+        rm -f -- "$tmp"
         _ocs_err "login failed"
         return 1
     fi
-    _ocs_audit login "$name"
+    mv -f -- "$tmp" "$dest" || return 1
+    who=$(KUBECONFIG=$dest oc whoami --request-timeout="${OCS_TIMEOUT}s" 2>/dev/null)
+    _ocs_audit login "$name" "as=${who:-?}"
     _ocs_use "$i" noconfirm
+}
+
+_ocs_logout_one() { # index
+    local name=${_OCS_N[$1]} f who
+    _ocs_creds_kc "$name"; f=$REPLY
+    [[ -e $f ]] || { _ocs_warn "not logged in to $name in this session"; return 1; }
+    who=$(KUBECONFIG=$f oc whoami --request-timeout="${OCS_TIMEOUT}s" 2>/dev/null)
+    KUBECONFIG=$f oc logout --request-timeout="${OCS_TIMEOUT}s" >/dev/null 2>&1 ||
+        _ocs_warn "$name: token could not be revoked on the server, removed locally"
+    _ocs_sid
+    rm -f -- "$f" "$REPLY/$name.login.kubeconfig"
+    _ocs_audit logout "$name" "as=${who:-?}"
+    _ocs_ok "logged out of $name${who:+ ($who)}"
+    if [[ $name == "${OCS_CLUSTER:-}" && ${KUBECONFIG:-} == *".login.kubeconfig" ]]; then
+        _ocs_off
+    fi
+}
+
+_ocs_logout() { # [cluster | -a]
+    local i n=0
+    _ocs_load || return 1
+    command -v oc >/dev/null 2>&1 || { _ocs_err "oc not found in PATH"; return 1; }
+    case ${1:-} in
+        -a | --all)
+            for i in "${!_OCS_N[@]}"; do
+                _ocs_creds_kc "${_OCS_N[i]}"
+                [[ -e $REPLY ]] && { _ocs_logout_one "$i"; ((n++)); }
+            done
+            ((n)) || _ocs_info "no logins in this session"
+            return 0
+            ;;
+        '')
+            if [[ -n ${OCS_CLUSTER:-} ]] && _ocs_find "$OCS_CLUSTER"; then :; else _ocs_pick_cluster "" || return 1; fi
+            ;;
+        *) _ocs_resolve "$1" || return 1 ;;
+    esac
+    _ocs_logout_one "$REPLY"
 }
 
 # ------------------------------------------------------------- namespaces ---
@@ -514,9 +604,9 @@ _ocs_ns() { # [namespace]
         for p in "${list[@]}"; do
             [[ -z $p ]] && continue
             if [[ $p == openshift* || $p == kube-* || $p == default ]]; then
-                items+=("$p"$'\t'"${_oc_d}${p}${_oc_0}")
+                items+=("$p"$'\t\t'"${_oc_d}${p}${_oc_0}"$'\t')
             else
-                items+=("$p"$'\t'"${_oc_b}${p}${_oc_0}")
+                items+=("$p"$'\t\t'"${_oc_b}${p}${_oc_0}"$'\t')
             fi
         done
         _ocs_pick "namespace @ $OCS_CLUSTER" "" "$_OCS_NS" "" "${items[@]}" || return 1
@@ -536,10 +626,13 @@ _ocs_list() {
     _ocs_widths
     for i in "${!_OCS_N[@]}"; do
         _ocs_src_kc "$i"
-        if [[ -r $REPLY ]]; then cred="${_oc_g}✓ creds${_oc_0}"
-        elif [[ -z ${_OCS_K[i]} ]]; then cred="${_oc_y}↪ login${_oc_0}"
-        else cred="${_oc_r}✗ no kc${_oc_0}"
-        fi
+        # literal padding: printf widths count bytes, not characters, in the C locale
+        case $_OCS_SRC in
+            login) cred="${_oc_g}✓ session${_oc_0}" ;;
+            static) if [[ -r $REPLY ]]; then cred="${_oc_g}✓ static ${_oc_0}"
+                    else cred="${_oc_r}✗ no kc  ${_oc_0}"; fi ;;
+            *) cred="${_oc_y}↪ login  ${_oc_0}" ;;
+        esac
         _ocs_line "$i" "$cred"
         printf '%s\n' "$REPLY"
     done
@@ -624,7 +717,7 @@ _ocs_run() { # name [--] cmd...
     local i=$REPLY
     shift
     [[ $1 == -- ]] && shift
-    _ocs_audit run "${_OCS_N[i]}" "$*"
+    _ocs_audit run "${_OCS_N[i]}" "cmd=\"$*\""
     _ocs_run_idx "$i" "$@"
 }
 
@@ -661,7 +754,7 @@ _ocs_each() { # [-e env] [-m glob] [-y] [--] cmd...
     for i in "${sel[@]}"; do
         _ocs_badge "${_OCS_E[i]}" "$_OCS_EW"
         printf '\n%s━━%s %s %s%s%s %s━━━━━━━━━━━━━━━━━━━━%s\n' "$_oc_c" "$_oc_0" "$REPLY" "$_oc_b" "${_OCS_N[i]}" "$_oc_0" "$_oc_c" "$_oc_0"
-        _ocs_audit run "${_OCS_N[i]}" "$*"
+        _ocs_audit run "${_OCS_N[i]}" "cmd=\"$*\""
         _ocs_run_idx "$i" "$@"; rc=$?
         ((rc)) && fails+=("${_OCS_N[i]}($rc)")
     done
@@ -679,10 +772,10 @@ _ocs_shell() { # [query]  -> isolated subshell bound to a cluster
 
 # ---------------------------------------------------------------- misc ---
 
-_ocs_audit() { # action cluster [details]
+_ocs_audit() { # action cluster [extra key=value]
     [[ $OCS_AUDIT == 1 ]] || return 0
-    local msg="action=$1 cluster=$2 owner=$_OCS_OWNER user=${USER:-?} from=${SSH_CLIENT%% *} pid=${BASHPID:-$$}"
-    [[ -n ${3:-} ]] && msg+=" cmd=\"$3\""
+    local msg="action=$1 cluster=$2 owner=$_OCS_OWNER user=${USER:-?} from=${SSH_CLIENT%% *} session=${OCS_SESSION:-?}"
+    [[ -n ${3:-} ]] && msg+=" $3"
     _ocs_mkdir "$OCS_STATE_DIR" && printf '%(%F %T)T %s\n' -1 "$msg" >>"$OCS_STATE_DIR/audit.log" 2>/dev/null
     command -v logger >/dev/null 2>&1 && logger -t ocs -- "$msg" 2>/dev/null
     return 0
@@ -698,7 +791,9 @@ _ocs_template() {
 #   env         prod / stage / test / dev / lab ...  (prod => red badge + confirmation)
 #   api         https://api.<cluster>.<domain>:6443
 #   kubeconfig  path to a static kubeconfig (e.g. installer auth/kubeconfig; ~ allowed)
-#               or "login" => per-person token kept by `ocs login`
+#               or "login" => no static credentials, use `ocs login <name> -u <user>`
+#               (any cluster accepts `ocs login`; the login wins over the static kubeconfig
+#               and lives only in the current terminal session)
 #   description free text
 #
 # /etc/ocs/clusters.conf is loaded first, ~/.config/ocs/clusters.conf overrides by name.
@@ -724,14 +819,15 @@ _ocs_help() {
 ${b}${c}⎈ ocs${z} ${d}v$OCS_VERSION — OpenShift Cluster Switcher${z}
 
   ${b}ocs${z}                       interactive cluster picker
-  ${b}ocs${z} <name>                switch (exact, prefix or unique substring match)
+  ${b}ocs${z} <name>                switch (cluster name: exact, prefix or substring)
   ${b}ocs -${z}                     back to previous cluster
-  ${b}ocs use${z} <name>            switch (for names clashing with subcommands)
+  ${b}ocs select${z} <name>         same, for names clashing with subcommands (alias: use)
   ${b}ocs ls${z}                    list clusters and credential state
   ${b}ocs status${z}                API health, identity and version of all clusters (parallel)
   ${b}ocs current${z}               show active cluster, user, namespace
   ${b}ocs ns${z} [namespace]        switch namespace (picker if omitted)
-  ${b}ocs login${z} [name] [args]   oc login into a login-mode cluster
+  ${b}ocs login${z} [name] [-u user] oc login (no TLS question), only for this session
+  ${b}ocs logout${z} [name | -a]    log out (token revoked) of one / all clusters
   ${b}ocs run${z} <name> -- cmd     run one command against a cluster without switching
   ${b}ocs each${z} [-e env] [-m glob] [-y] -- cmd
                             run a command on many clusters
@@ -740,24 +836,26 @@ ${b}${c}⎈ ocs${z} ${d}v$OCS_VERSION — OpenShift Cluster Switcher${z}
   ${b}ocs edit${z} [-s]             edit user (or -s system) config
 
   ${d}config : $OCS_SYSTEM_CONFIG, $OCS_USER_CONFIG
-  state  : $OCS_STATE_DIR   session: $OCS_RUNTIME_DIR/<pid>${z}
+  state  : $OCS_STATE_DIR   session: $OCS_RUNTIME_DIR/${OCS_SESSION:-<pid>}${z}
 EOF
 }
 
 ocs() {
     _ocs_colors
     _ocs_owner
+    _ocs_session
     local cmd=${1:-}
     (($#)) && shift
     case $cmd in
         '' | pick | menu) _ocs_select "" ;;
         -) _ocs_prev ;;
-        use | sw | switch) _ocs_select "${1:-}" ;;
+        select | sel | use | sw | switch) _ocs_select "${1:-}" ;;
         ls | list) _ocs_list ;;
         st | status) _ocs_status ;;
         cur | current | info) _ocs_current ;;
         ns | project) _ocs_ns "$@" ;;
         login) _ocs_login "$@" ;;
+        logout) _ocs_logout "$@" ;;
         run | exec) _ocs_run "$@" ;;
         each | all) _ocs_each "$@" ;;
         sh | shell) _ocs_shell "$@" ;;
@@ -777,10 +875,12 @@ _ocs_prompt_hook() {
     if [[ -n ${OCS_CLUSTER:-} && -n ${KUBECONFIG:-} ]]; then
         _ocs_ns_refresh
         if [[ -z ${NO_COLOR:-} ]]; then
+            local who=''
+            [[ $OCS_PROMPT_USER == 1 && -n ${OCS_WHO:-} ]] && who=$'\001\e[0;32m\002'"$OCS_WHO"
             _ocs_env_style "${OCS_ENV:-}"
-            _OCS_PS1=$'\001'"$REPLY"$'\002'" ${OCS_CLUSTER} "$'\001\e[0;36m\002'":${_OCS_NS}"$'\001\e[0m\002 '
+            _OCS_PS1=$'\001'"$REPLY"$'\002'" ${OCS_CLUSTER} "$'\001\e[0m\002'"$who"$'\001\e[0;36m\002'":${_OCS_NS}"$'\001\e[0m\002 '
         else
-            _OCS_PS1="[${OCS_CLUSTER}:${_OCS_NS}] "
+            _OCS_PS1="[${OCS_CLUSTER}${OCS_WHO:+ $OCS_WHO}:${_OCS_NS}] "
         fi
     else
         _OCS_PS1=''
@@ -790,19 +890,37 @@ _ocs_prompt_hook() {
 
 _ocs_complete() {
     local cur=${COMP_WORDS[COMP_CWORD]} prev=${COMP_WORDS[COMP_CWORD - 1]}
-    local cmds='use ls status current ns login run each shell off edit help'
+    local cmds='select ls status current ns login logout run each shell off edit help'
     _ocs_load quiet 2>/dev/null
     if ((COMP_CWORD == 1)); then
         mapfile -t COMPREPLY < <(compgen -W "$cmds ${_OCS_N[*]}" -- "$cur")
     elif ((COMP_CWORD == 2)); then
         case $prev in
-            use | sw | switch | login | run | exec | sh | shell)
+            select | sel | use | sw | switch | login | run | exec | sh | shell)
                 mapfile -t COMPREPLY < <(compgen -W "${_OCS_N[*]}" -- "$cur") ;;
+            logout) mapfile -t COMPREPLY < <(compgen -W "-a ${_OCS_N[*]}" -- "$cur") ;;
             each | all) mapfile -t COMPREPLY < <(compgen -W '-e -m -y --' -- "$cur") ;;
             edit) mapfile -t COMPREPLY < <(compgen -W '-s' -- "$cur") ;;
         esac
     elif [[ ${COMP_WORDS[1]} == run || ${COMP_WORDS[1]} == each ]]; then
         mapfile -t COMPREPLY < <(compgen -c -- "$cur")
+    fi
+}
+
+# Remove a shell/session dir; session tokens are revoked on the server first (in the background).
+_ocs_drop_dir() {
+    local d=${1%/} f
+    if [[ $OCS_LOGOUT_ON_EXIT == 1 ]] && compgen -G "$d/creds/*.kubeconfig" >/dev/null && command -v oc >/dev/null 2>&1; then
+        mv -f -- "$d" "$d.closing" 2>/dev/null || return 0
+        (
+            for f in "$d.closing"/creds/*.kubeconfig; do
+                KUBECONFIG=$f oc logout --request-timeout=5s
+            done
+            rm -rf -- "$d.closing"
+        ) >/dev/null 2>&1 </dev/null &
+        disown 2>/dev/null
+    else
+        rm -rf -- "$d"
     fi
 }
 
@@ -813,13 +931,14 @@ _ocs_cleanup_stale() {
         [[ -d $d ]] || continue
         p=${d%/}; p=${p##*/}
         [[ $p =~ ^[0-9]+$ ]] || continue
-        kill -0 "$p" 2>/dev/null || rm -rf -- "$d"
+        kill -0 "$p" 2>/dev/null || _ocs_drop_dir "$d"
     done
 }
 
-_ocs_cleanup_self() { rm -rf -- "$OCS_RUNTIME_DIR/${BASHPID:-$$}"; }
+_ocs_cleanup_self() { _ocs_drop_dir "$OCS_RUNTIME_DIR/${BASHPID:-$$}"; }
 
 if [[ ${BASH_SOURCE[0]} == "$0" ]]; then
+    _ocs_session
     _OCS_EXEC=1
     ocs "$@"
     exit $?
@@ -827,6 +946,7 @@ fi
 
 _ocs_colors
 _ocs_owner
+_ocs_session
 complete -F _ocs_complete ocs
 _ocs_cleanup_stale
 
@@ -841,6 +961,14 @@ if [[ $- == *i* ]]; then
             PROMPT_COMMAND="_ocs_prompt_hook${PROMPT_COMMAND:+;$PROMPT_COMMAND}"
         fi
         PS1='${_OCS_PS1}'"$PS1"
+    fi
+
+    if [[ -n ${OCS_CLUSTER:-} && ${KUBECONFIG:-} == "$OCS_RUNTIME_DIR/"* && ${KUBECONFIG:-} != "$OCS_RUNTIME_DIR/${BASHPID:-$$}/"* ]]; then
+        if _ocs_load quiet && _ocs_find "$OCS_CLUSTER" && _ocs_src_kc "$REPLY" && [[ $_OCS_SRC != none ]]; then
+            _ocs_find "$OCS_CLUSTER" && OCS_VERIFY=0 _ocs_use "$REPLY" noconfirm 2>/dev/null
+        else
+            _ocs_off 2>/dev/null
+        fi
     fi
 
     if [[ -z ${OCS_CLUSTER:-} ]]; then

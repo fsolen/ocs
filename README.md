@@ -15,7 +15,7 @@ yönetmek için renkli TUI cluster seçici. Saf bash (≥ 4), ek bağımlılığ
 Prompt'a renkli bir rozet eklenir (prod = kırmızı, stage = sarı, test = yeşil, dev = cyan, lab = mavi):
 
 ```
- prod-ist :myapp $ oc get pods
+ prod-ist fatih.solen:myapp $ oc get pods
 ```
 
 ## Neden güvenli? (paylaşılan `kni` / cluster-adlı kullanıcılar)
@@ -27,7 +27,7 @@ Prompt'a renkli bir rozet eklenir (prod = kırmızı, stage = sarı, test = yeş
 | Cluster seçmeden yanlışlıkla `~/.kube/config`'teki cluster'a komut gitmesi | `OCS_GUARD=1`: cluster seçili değilse `KUBECONFIG=/dev/null`. `oc` hiçbir yere gitmez. |
 | Prod'a yanlışlıkla geçmek | Prod cluster'lar kırmızı gösterilir, geçişte ve `ocs each` öncesinde onay sorulur. |
 | `kni` altında kimin ne yaptığı belli değil | Her switch/login/run işlemi `~/.local/state/ocs/audit.log` dosyasına ve syslog'a (`logger -t ocs`) **gerçek kişi** bilgisiyle yazılır (`SUDO_USER` / `logname` / `OCS_OWNER`). |
-| Token ile login'lerde kişilerin token'ları karışıyor | `login` modundaki cluster'larda token'lar kişi başına saklanır: `~/.local/state/ocs/kubeconfigs/<kişi>/<cluster>.kubeconfig` |
+| Aynı Linux kullanıcısıyla bağlanan kişilerin login'leri karışıyor | `ocs login` kimlikleri **terminal oturumuna** özeldir (`$XDG_RUNTIME_DIR/ocs/<oturum>/creds/`). Her SSH bağlantısı, tmux pane'i veya `su -` yeni bir oturumdur; `ocs shell` alt kabukları ise kendi oturumlarının login'lerini görür. Oturum kapanınca token'lar sunucuda iptal edilir (`oc logout`) ve silinir. |
 
 ## Kurulum
 
@@ -56,7 +56,9 @@ dev-01     | dev   | https://api.dev-01.example.com:6443    | login             
 ```
 
 - **kubeconfig = dosya yolu**: statik kubeconfig (ör. installer'ın `auth/kubeconfig` dosyası). `~` desteklenir.
-- **kubeconfig = `login`** (veya boş): `ocs login <cluster>` ile `oc login` yapılır, token kişiye özel dosyada saklanır.
+- **kubeconfig = `login`** (veya boş): statik kimlik yoktur. Bu cluster'a geçince doğrudan kullanıcı adı, ardından şifre sorulur.
+- Her cluster'da `ocs login` kullanılabilir. Oturumdaki login, statik kubeconfig'e göre önceliklidir; `ocs logout` sonrasında statik kubeconfig'e geri dönülür.
+- Arama ve eşleşme yalnızca **cluster adına** göre yapılır; açıklama alanı aranmaz.
 - **env** rengi ve prod korumasını belirler: `prod*`, `prd*` ve `live` prod sayılır.
 
 ## Kullanım
@@ -71,7 +73,10 @@ ocs ns myapp             # doğrudan namespace
 ocs ls                   # cluster listesi ve credential durumu
 ocs status               # tüm cluster'ların paralel kontrolü: /readyz, oc whoami, OCP versiyonu
 ocs current              # aktif cluster, kullanıcı, namespace, KUBECONFIG
-ocs login dev-01         # login modundaki cluster'a oc login (ek argümanlar oc login'e gider)
+ocs select stage         # geçişin uzun hâli (alias: use)
+ocs login dev-01 -u fatih.solen   # oc login: sertifika sorusu yok, doğrudan şifre sorar; sadece bu terminal
+ocs login -u fatih.solen          # aktif cluster'a login (-u verilmezse kullanıcı adı sorulur)
+ocs logout dev-01        # token'ı sunucuda iptal eder ve siler (ocs logout -a: bu oturumdaki tüm login'ler)
 ocs run prod-ist -- oc get nodes            # geçiş yapmadan tek komut çalıştır
 ocs each -e prod -- oc get clusterversion   # birden fazla cluster'da komut çalıştır (-m 'glob', -y)
 ocs shell stage-01       # cluster'a bağlı alt kabuk aç (exit ile geri dön)
@@ -97,7 +102,11 @@ Tab tamamlama komutlar ve cluster isimleri için çalışır. `ocs.sh` doğrudan
 | `OCS_AUDIT` | `1` | Audit log ve syslog kaydı |
 | `OCS_FZF` | `auto` | `0` ile fzf kullanımını kapat |
 | `OCS_TIMEOUT` | `3` | API kontrolleri için saniye cinsinden zaman aşımı |
-| `OCS_LOGIN_ARGS` | | `oc login` için ek argümanlar, ör. `--insecure-skip-tls-verify` |
+| `OCS_LOGIN_INSECURE` | `1` | `oc login --insecure-skip-tls-verify`: sertifika sorusu sorulmaz |
+| `OCS_LOGIN_USER` | | Kullanıcı adı sorusunda varsayılan değer |
+| `OCS_LOGOUT_ON_EXIT` | `1` | Oturum kapanınca login token'larını sunucuda iptal et |
+| `OCS_PROMPT_USER` | `1` | Prompt rozetinde oturum açmış kullanıcıyı göster |
+| `OCS_LOGIN_ARGS` | | `oc login` için ek argümanlar |
 | `OCS_OWNER` | | Paylaşılan kullanıcılarda gerçek kişiyi belirtir (aşağıya bakın) |
 | `OCS_SYSTEM_CONFIG` / `OCS_USER_CONFIG` | `/etc/ocs/clusters.conf` / `~/.config/ocs/clusters.conf` | Config dosyalarının yolları |
 
@@ -120,7 +129,7 @@ demo/run.sh rm                       # demo'yu kaldırır
 
 1. **`kni` ile doğrudan SSH yapılıyorsa kişiyi taşıyın.** `logname` bu durumda `kni` döner. İstemci tarafında
    `ssh -o SetEnv=OCS_OWNER=fatih kni@host` kullanın ve sunucuda `sshd_config` içine `AcceptEnv OCS_OWNER` ekleyin.
-   Böylece audit log'da kişi görünür ve login token'ları kişiye özel tutulur. Daha da iyisi: herkes kendi kullanıcısıyla
+   Böylece audit log'da kişi görünür. Daha da iyisi: herkes kendi kullanıcısıyla
    girsin, installer kubeconfig'lerini bir grup (ör. `ocp-admins`, mod `0640`) ile paylaşın.
 2. **Installer kubeconfig'leri (system:admin) acil durum anahtarıdır.** Günlük işler için OAuth/LDAP + `login` modu
    kullanın. Admin kubeconfig'leri sadece break-glass senaryolarında kullanın.

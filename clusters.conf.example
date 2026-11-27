@@ -6,7 +6,8 @@
 #   env         prod / stage / test / dev / lab ...  (prod => red badge + confirmation)
 #   api         https://api.<cluster>.<domain>:6443
 #   kubeconfig  path to a static kubeconfig (e.g. installer auth/kubeconfig; ~ allowed)
-#               or "login" => per-person token kept by `ocs login`
+#               or "login" => no static credentials: switching asks username + password
+#               (any cluster accepts `ocs login`; logins live only in the current terminal session)
 #   description free text
 #
 # /etc/ocs/clusters.conf is loaded first, ~/.config/ocs/clusters.conf overrides by name.
@@ -19,5 +20,5 @@
 # Clusters whose Linux user is named after the cluster
 # lab-sno   | lab   | https://api.lab-sno.example.com:6443   | /home/lab-sno/auth/kubeconfig                | SNO lab
 
-# Personal login (OAuth / LDAP token), stored per person under ~/.local/state/ocs/kubeconfigs/<owner>/
+# Personal login (OAuth / LDAP), per terminal session, revoked when the session ends
 # dev-01    | dev   | https://api.dev-01.example.com:6443    | login                                        | Dev cluster
