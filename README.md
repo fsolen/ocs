@@ -64,7 +64,7 @@ dev-01     | dev   | https://api.dev-01.example.com:6443    | login             
 ## Kullanım
 
 ```bash
-ocs                      # interaktif seçici (yazarak filtrele, ↑↓, Enter, Esc)
+ocs                      # interaktif seçici: ready durumu, kullanıcı ve sürüm ile (yazarak filtrele, ↑↓, Enter, Esc)
 ocs prod-ist             # doğrudan geçiş
 ocs stage                # benzersiz önek/alt metin eşleşmesi yeterli; birden fazla eşleşirse menü açılır
 ocs -                    # önceki cluster'a dön (namespace'i de hatırlar)
@@ -102,6 +102,8 @@ Tab tamamlama komutlar ve cluster isimleri için çalışır. `ocs.sh` doğrudan
 | `OCS_AUDIT` | `1` | Audit log ve syslog kaydı |
 | `OCS_FZF` | `auto` | `0` ile fzf kullanımını kapat |
 | `OCS_TIMEOUT` | `3` | API kontrolleri için saniye cinsinden zaman aşımı |
+| `OCS_PICK_STATUS` | `1` | Seçicide her cluster için hazır olma durumu, oturum açmış kullanıcı ve sürüm (paralel kontrol) |
+| `OCS_PICK_TIMEOUT` | `2` | Seçicideki kontrol için zaman aşımı (sn) |
 | `OCS_LOGIN_INSECURE` | `1` | `oc login --insecure-skip-tls-verify`: sertifika sorusu sorulmaz |
 | `OCS_LOGIN_USER` | | Kullanıcı adı sorusunda varsayılan değer (Enter ile kabul edilir) |
 | `OCS_LOGOUT_ON_EXIT` | `1` | Oturum kapanınca login token'larını sunucuda iptal et |

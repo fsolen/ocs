@@ -34,6 +34,8 @@ _OCS_SELF=$(readlink -f -- "${BASH_SOURCE[0]}" 2>/dev/null || printf '%s' "${BAS
 : "${OCS_AUDIT:=1}"          # log switches/logins to audit.log and syslog
 : "${OCS_FZF:=auto}"         # auto | 1 | 0
 : "${OCS_TIMEOUT:=3}"        # seconds for API / whoami checks
+: "${OCS_PICK_STATUS:=1}"    # picker shows API readiness, logged-in user and version (parallel probe)
+: "${OCS_PICK_TIMEOUT:=2}"   # seconds for the picker probe
 : "${OCS_LOGIN_ARGS:=}"      # extra args for `oc login`
 : "${OCS_LOGIN_INSECURE:=1}" # oc login --insecure-skip-tls-verify (no certificate question, straight to password)
 : "${OCS_LOGIN_USER:=}"      # default answer for the `ocs login` username prompt
@@ -369,11 +371,17 @@ _ocs_menu() {
 
 _ocs_pick_cluster() { # query -> REPLY index
     local i items=() preview=''
+    _OCS_ST=()
+    if [[ $OCS_PICK_STATUS == 1 ]]; then
+        [[ -t 2 ]] && printf '%s⎈ checking %s clusters…%s\r' "$_oc_d" "${#_OCS_N[@]}" "$_oc_0" >&2
+        _ocs_probe "$OCS_PICK_TIMEOUT"
+        [[ -t 2 ]] && printf '\e[2K' >&2
+    fi
     _ocs_widths
     for i in "${!_OCS_N[@]}"; do
         _ocs_src_kc "$i"; local kc="$_OCS_SRC $REPLY"
         [[ $_OCS_SRC == none ]] && kc='none (ocs login)'
-        _ocs_line "$i"
+        _ocs_line "$i" "${_OCS_ST[i]:-}"
         items+=("$i"$'\t'"$_L_PRE"$'\t'"$_L_NAME"$'\t'"$_L_POST"$'\t'"${_OCS_A[i]}"$'\t'"$kc")
     done
     preview='printf "API         : %s\nCredentials : %s\nreadyz      : " {5} {6}; '
@@ -650,44 +658,61 @@ _ocs_current() {
     printf '   %sKUBECONFIG=%s%s\n' "$_oc_d" "$KUBECONFIG" "$_oc_0" >&2
 }
 
-_ocs_status() {
-    local i tmp code who ver api_s auth_s
-    _ocs_load || return 1
-    command -v curl >/dev/null 2>&1 || { _ocs_err "curl not found"; return 1; }
+# Parallel health/identity probe of all clusters -> _OCS_ST[i] (formatted status columns)
+_ocs_probe() { # timeout
+    local t=$1 i tmp code who ver src api_s auth_s
+    _OCS_ST=()
+    command -v curl >/dev/null 2>&1 || return 1
     tmp=$(mktemp -d) || return 1
-    _ocs_info "checking ${#_OCS_N[@]} clusters (timeout ${OCS_TIMEOUT}s)…"
     (
         for i in "${!_OCS_N[@]}"; do
             (
-                code=$(curl -sk -m "$OCS_TIMEOUT" -o /dev/null -w '%{http_code}' "${_OCS_A[i]}/readyz" 2>/dev/null)
-                who='' ver=''
+                code=$(curl -sk -m "$t" -o /dev/null -w '%{http_code}' "${_OCS_A[i]}/readyz" 2>/dev/null)
+                code=${code:-000} who='' ver=''
                 _ocs_src_kc "$i"
-                if [[ -r $REPLY ]] && command -v oc >/dev/null 2>&1; then
+                src=$_OCS_SRC
+                if [[ $code != 000 && $src != none && -r $REPLY ]] && command -v oc >/dev/null 2>&1; then
                     export KUBECONFIG=$REPLY
-                    who=$(oc whoami --request-timeout="${OCS_TIMEOUT}s" 2>/dev/null)
-                    [[ -n $who ]] && ver=$(oc get clusterversion version --request-timeout="${OCS_TIMEOUT}s" \
+                    who=$(oc whoami --request-timeout="${t}s" 2>/dev/null)
+                    [[ -n $who ]] && ver=$(oc get clusterversion version --request-timeout="${t}s" \
                         -o 'jsonpath={.status.desired.version}' 2>/dev/null)
                 fi
-                printf '%s\n%s\n%s\n' "${code:-000}" "$who" "$ver" >"$tmp/$i"
+                printf '%s\n%s\n%s\n%s\n' "$code" "$who" "$ver" "$src" >"$tmp/$i"
             ) &
         done
         wait
     )
-    _ocs_widths
     for i in "${!_OCS_N[@]}"; do
-        { read -r code; read -r who; read -r ver; } <"$tmp/$i"
+        { read -r code; read -r who; read -r ver; read -r src; } <"$tmp/$i"
+        # text padded separately: printf widths count bytes, and the symbols are multi-byte
         case $code in
-            200) printf -v api_s '%s%-9s%s' "$_oc_g" "✓ ready" "$_oc_0" ;;
-            000) printf -v api_s '%s%-9s%s' "$_oc_r" "✗ down" "$_oc_0" ;;
-            *)   printf -v api_s '%s%-9s%s' "$_oc_y" "! $code" "$_oc_0" ;;
+            200) api_s="${_oc_g}✓ $(printf '%-5s' ready)${_oc_0}" ;;
+            000) api_s="${_oc_r}✗ $(printf '%-5s' down)${_oc_0}" ;;
+            *)   api_s="${_oc_y}! $(printf '%-5s' "$code")${_oc_0}" ;;
         esac
-        if [[ -n $who ]]; then printf -v auth_s '%s%-22.22s%s' "$_oc_g" "$who" "$_oc_0"
-        else printf -v auth_s '%s%-22s%s' "$_oc_d" "-" "$_oc_0"
+        if [[ -n $who ]]; then
+            printf -v auth_s '%s%-22.22s%s' "$_oc_g" "$who" "$_oc_0"
+        elif [[ $src == none ]]; then
+            auth_s="${_oc_y}↪ $(printf '%-20s' 'login needed')${_oc_0}"
+        else
+            printf -v auth_s '%s%-22s%s' "$_oc_d" "-" "$_oc_0"
         fi
-        _ocs_line "$i" "$api_s  $auth_s  ${_oc_m}$(printf '%-10s' "${ver:--}")${_oc_0}"
-        printf '%s\n' "$REPLY"
+        _OCS_ST[i]="$api_s  $auth_s  ${_oc_m}$(printf '%-8s' "${ver:--}")${_oc_0}"
     done
     rm -rf -- "$tmp"
+}
+
+_ocs_status() {
+    local i
+    _ocs_load || return 1
+    command -v curl >/dev/null 2>&1 || { _ocs_err "curl not found"; return 1; }
+    _ocs_info "checking ${#_OCS_N[@]} clusters (timeout ${OCS_TIMEOUT}s)…"
+    _ocs_probe "$OCS_TIMEOUT"
+    _ocs_widths
+    for i in "${!_OCS_N[@]}"; do
+        _ocs_line "$i" "${_OCS_ST[i]}"
+        printf '%s\n' "$REPLY"
+    done
 }
 
 # --------------------------------------------------------------- running ---
