@@ -17,7 +17,7 @@ if [ -z "${BASH_VERSION:-}" ] || [ "${BASH_VERSINFO[0]}" -lt 4 ]; then
     return 1 2>/dev/null || exit 1
 fi
 
-OCS_VERSION="1.2.0"
+OCS_VERSION="0.1.0"
 _OCS_WARNED=${_OCS_WARNED:-}
 _OCS_SELF=$(readlink -f -- "${BASH_SOURCE[0]}" 2>/dev/null || printf '%s' "${BASH_SOURCE[0]}")
 _ocs_mtime() { stat -c %Y -- "$1" 2>/dev/null || stat -f %m -- "$1" 2>/dev/null; }
@@ -210,6 +210,30 @@ _ocs_src_kc() {
 }
 
 # exact/prefix/substring match on the cluster name; picker (pre-filtered) when ambiguous
+# Keep only clusters whose name matches REGEX (case-insensitive, like `grep -iE`).
+_ocs_filter() { # regex
+    local re=${1,,} i fn=() fe=() fa=() fk=() fd=()
+    for i in "${!_OCS_N[@]}"; do
+        [[ ${_OCS_N[i],,} =~ $re ]] || continue
+        fn+=("${_OCS_N[i]}") fe+=("${_OCS_E[i]}") fa+=("${_OCS_A[i]}") fk+=("${_OCS_K[i]}") fd+=("${_OCS_D[i]}")
+    done
+    _OCS_N=("${fn[@]}") _OCS_E=("${fe[@]}") _OCS_A=("${fa[@]}") _OCS_K=("${fk[@]}") _OCS_D=("${fd[@]}")
+    ((${#_OCS_N[@]})) || { _ocs_err "no cluster name matches '$1'"; return 1; }
+}
+
+# Parse a leading "-m REGEX" -> _OCS_M (regex), _OCS_SHIFT (args consumed)
+_ocs_opt_m() {
+    _OCS_M='' _OCS_SHIFT=0
+    case ${1:-} in
+        -m | --match)
+            [[ -n ${2:-} ]] || { _ocs_err "-m needs a pattern"; return 2; }
+            _OCS_M=$2 _OCS_SHIFT=2 ;;
+        -m?*) _OCS_M=${1#-m} _OCS_SHIFT=1 ;;
+        --match=*) _OCS_M=${1#*=} _OCS_SHIFT=1 ;;
+    esac
+    return 0
+}
+
 _ocs_resolve() {
     local rc
     _ocs_find "$1"; rc=$?
@@ -291,6 +315,11 @@ _ocs_menu() {
     ((eg)) || shopt -u extglob
 
     saved=$(stty -g </dev/tty 2>/dev/null) || { _ocs_err "no terminal available"; return 1; }
+    # `read -n` turns ISIG back on, so Ctrl+C arrives as SIGINT: catch it to restore the terminal
+    local oldint krc
+    oldint=$(trap -p INT)
+    _OCS_INTR=0
+    trap '_OCS_INTR=1' INT
     stty -echo -icanon -isig min 1 time 0 </dev/tty
     printf '\e[?1049h\e[?25l' >/dev/tty
 
@@ -338,7 +367,13 @@ _ocs_menu() {
         out+=$'\e['"$rows"';1H'"${_oc_d} ↑↓ move · enter select · type to filter · ctrl-u clear · esc cancel${_oc_0}"
         printf '%s' "$out" >/dev/tty
 
-        IFS= read -rsn1 k </dev/tty || break
+        # short timeouts: bash restarts `read` after a trapped SIGINT, so poll the flag
+        while :; do
+            IFS= read -rsn1 -t 0.2 k </dev/tty
+            krc=$?
+            ((krc == 0 || _OCS_INTR || krc <= 128)) && break
+        done
+        ((krc == 0 && !_OCS_INTR)) || break
         case $k in
             $'\e')
                 rest=''
@@ -368,6 +403,8 @@ _ocs_menu() {
 
     printf '\e[?25h\e[?1049l' >/dev/tty
     stty "$saved" </dev/tty
+    trap - INT
+    [[ -n $oldint ]] && eval "$oldint"
     return $rc
 }
 
@@ -377,7 +414,9 @@ _ocs_pick_cluster() { # query -> REPLY index
     if [[ $OCS_PICK_STATUS == 1 ]]; then
         [[ -t 2 ]] && printf '%s⎈ checking %s clusters…%s\r' "$_oc_d" "${#_OCS_N[@]}" "$_oc_0" >&2
         _ocs_probe "$OCS_PICK_TIMEOUT"
-        [[ -t 2 ]] && printf '\e[2K' >&2
+        local prc=$?
+        [[ -t 2 ]] && printf '\e[2K\r' >&2
+        ((prc == 130)) && return 130
     fi
     _ocs_widths
     for i in "${!_OCS_N[@]}"; do
@@ -476,6 +515,15 @@ _ocs_summary() {
 
 _ocs_select() { # [query]
     _ocs_load || return 1
+    if [[ -n ${_OCS_M:-} ]]; then
+        _ocs_filter "$_OCS_M" || return 1
+        if ((${#_OCS_N[@]} == 1)); then
+            _ocs_use 0
+        else
+            _ocs_pick_cluster "" && _ocs_use "$REPLY"
+        fi
+        return
+    fi
     if [[ -n ${1:-} ]]; then
         _ocs_resolve "$1" || return 1
     else
@@ -631,6 +679,7 @@ _ocs_ns() { # [namespace]
 _ocs_list() {
     local i cred
     _ocs_load || return 1
+    if [[ -n ${_OCS_M:-} ]]; then _ocs_filter "$_OCS_M" || return 1; fi
     _ocs_widths
     for i in "${!_OCS_N[@]}"; do
         _ocs_src_kc "$i"
@@ -662,10 +711,12 @@ _ocs_current() {
 
 # Parallel health/identity probe of all clusters -> _OCS_ST[i] (formatted status columns)
 _ocs_probe() { # timeout
-    local t=$1 i tmp code who ver src api_s auth_s
+    local t=$1 i tmp code who ver src api_s auth_s oldint intr=0 rc
     _OCS_ST=()
     command -v curl >/dev/null 2>&1 || return 1
     tmp=$(mktemp -d) || return 1
+    oldint=$(trap -p INT)
+    trap 'intr=1' INT
     (
         for i in "${!_OCS_N[@]}"; do
             (
@@ -684,8 +735,17 @@ _ocs_probe() { # timeout
         done
         wait
     )
+    rc=$?
+    # with job control Ctrl+C only reaches the subshell's process group: detect it by its status
+    ((rc == 130)) && intr=1
+    trap - INT
+    [[ -n $oldint ]] && eval "$oldint"
+    if ((intr)); then
+        rm -rf -- "$tmp"
+        return 130
+    fi
     for i in "${!_OCS_N[@]}"; do
-        { read -r code; read -r who; read -r ver; read -r src; } <"$tmp/$i"
+        { read -r code; read -r who; read -r ver; read -r src; } <"$tmp/$i" 2>/dev/null
         # text padded separately: printf widths count bytes, and the symbols are multi-byte
         case $code in
             200) api_s="${_oc_g}✓ $(printf '%-5s' ready)${_oc_0}" ;;
@@ -707,6 +767,7 @@ _ocs_probe() { # timeout
 _ocs_status() {
     local i
     _ocs_load || return 1
+    if [[ -n ${_OCS_M:-} ]]; then _ocs_filter "$_OCS_M" || return 1; fi
     command -v curl >/dev/null 2>&1 || { _ocs_err "curl not found"; return 1; }
     _ocs_info "checking ${#_OCS_N[@]} clusters (timeout ${OCS_TIMEOUT}s)…"
     _ocs_probe "$OCS_TIMEOUT"
@@ -747,7 +808,7 @@ _ocs_run() { # name [--] cmd...
 }
 
 _ocs_each() { # [-e env] [-m glob] [-y] [--] cmd...
-    local envf='' pat='*' yes=0 i rc fails=() sel=() prods=()
+    local envf='' pat='' yes=0 i rc fails=() sel=() prods=()
     while (($#)); do
         case $1 in
             -e | --env)   envf=$2; shift 2 ;;
@@ -760,9 +821,8 @@ _ocs_each() { # [-e env] [-m glob] [-y] [--] cmd...
     done
     (($#)) || { _ocs_err "usage: ocs each [-e env] [-m glob] [-y] [--] <command...>"; return 2; }
     _ocs_load || return 1
+    if [[ -n $pat ]]; then _ocs_filter "$pat" || return 1; fi
     for i in "${!_OCS_N[@]}"; do
-        # shellcheck disable=SC2053
-        [[ ${_OCS_N[i]} == $pat ]] || continue
         [[ -z $envf || ${_OCS_E[i],,} == "${envf,,}"* ]] || continue
         _ocs_src_kc "$i"
         [[ -r $REPLY ]] || { _ocs_warn "skip ${_OCS_N[i]}: no credentials"; continue; }
@@ -842,23 +902,26 @@ _ocs_help() {
     cat >&2 <<EOF
 ${b}${c}⎈ ocs${z} ${d}v$OCS_VERSION — OpenShift Cluster Switcher${z}
 
-  ${b}ocs${z}                       interactive cluster picker
+  ${b}ocs${z}                       interactive cluster picker (API ready / user / version)
+  ${b}ocs -m${z} <regex>            only clusters whose name matches (like grep -iE); one match switches directly
   ${b}ocs${z} <name>                switch (cluster name: exact, prefix or substring)
   ${b}ocs -${z}                     back to previous cluster
   ${b}ocs select${z} <name>         same, for names clashing with subcommands (alias: use)
-  ${b}ocs ls${z}                    list clusters and credential state
-  ${b}ocs status${z}                API health, identity and version of all clusters (parallel)
+  ${b}ocs ls${z} [-m regex]         list clusters and credential state
+  ${b}ocs status${z} [-m regex]     API health, identity and version of all clusters (parallel)
   ${b}ocs current${z}               show active cluster, user, namespace
   ${b}ocs ns${z} [namespace]        switch namespace (picker if omitted)
   ${b}ocs login${z} [name]          login to a "login" cluster (asks username/password), this session only
   ${b}ocs logout${z} [name | -a]    log out (token revoked) of one / all clusters
   ${b}ocs run${z} <name> -- cmd     run one command against a cluster without switching
-  ${b}ocs each${z} [-e env] [-m glob] [-y] -- cmd
+  ${b}ocs each${z} [-e env] [-m regex] [-y] -- cmd
                             run a command on many clusters
   ${b}ocs shell${z} [name]          subshell bound to a cluster (exit to return)
   ${b}ocs off${z}                   deselect cluster in this shell
   ${b}ocs edit${z} [-s]             edit user (or -s system) config
+  ${b}ocs version${z}               installed version and the file this shell has loaded
   ${b}ocs reload${z}                reload ocs in this shell (automatic after an update)
+  ${b}ocs help${z}                  this help
 
   ${d}config : $OCS_SYSTEM_CONFIG, $OCS_USER_CONFIG
   state  : $OCS_STATE_DIR   session: $OCS_RUNTIME_DIR/${OCS_SESSION:-<pid>}${z}
@@ -885,8 +948,21 @@ ocs() {
     _ocs_colors
     _ocs_owner
     _ocs_session
-    local cmd=${1:-}
+    local cmd=${1:-} _OCS_M=''
     (($#)) && shift
+    # `-m REGEX` before or after the command: ocs -m prod / ocs ls -m prod / ocs status -m ist
+    case $cmd in
+        -m | -m?* | --match | --match=*)
+            _ocs_opt_m "$cmd" "$@" || return
+            shift $((_OCS_SHIFT - 1))
+            cmd=${1:-}
+            (($#)) && shift
+            ;;
+        ls | list | st | status)
+            _ocs_opt_m "$@" || return
+            shift "$_OCS_SHIFT"
+            ;;
+    esac
     case $cmd in
         '' | pick | menu) _ocs_select "" ;;
         -) _ocs_prev ;;
@@ -932,7 +1008,7 @@ _ocs_prompt_hook() {
 
 _ocs_complete() {
     local cur=${COMP_WORDS[COMP_CWORD]} prev=${COMP_WORDS[COMP_CWORD - 1]}
-    local cmds='select ls status current ns login logout run each shell off edit reload version help'
+    local cmds='-m select ls status current ns login logout run each shell off edit reload version help'
     _ocs_load quiet 2>/dev/null
     if ((COMP_CWORD == 1)); then
         mapfile -t COMPREPLY < <(compgen -W "$cmds ${_OCS_N[*]}" -- "$cur")

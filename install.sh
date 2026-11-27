@@ -148,7 +148,7 @@ for h in "${homes[@]}"; do
             force_link "$LIB" "$ub" && chown -h "$owner" "$ub" && fix "$ub → $LIB" || true
         fi
     fi
-    # credential store of ocs < 1.1 (persistent per-person tokens); logins are per session now
+    # credential store of early versions (persistent per-person tokens); logins are per session now
     old="$h/.local/state/ocs/kubeconfigs"
     if [[ -d $old ]]; then
         rm -rf -- "$old"
@@ -163,7 +163,7 @@ installed=$("$BIN" version 2>/dev/null | head -1 || true)
 cat <<EOF
 
 ${B}ocs v$new_ver installed ($MODE)${Z}
-  Shells that already run ocs >= 1.2 update themselves on the next ${B}ocs${Z} command.
+  Shells that already run ocs >= 0.1.0 update themselves on the next ${B}ocs${Z} command.
   Shells still running an older version need one reload:
       ${B}source $LIB${Z}      ${D}(or open a new shell / exec bash -l)${Z}
 EOF

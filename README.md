@@ -54,7 +54,7 @@ config dosyaları (`/etc/ocs/clusters.conf`, `~/.config/ocs/clusters.conf`) dı�
   (aksi halde `~/.bashrc` eski kopyayı yükler ve `ocs` eski sürüm gibi davranır),
 - eski sürümlerin kalıcı token dizini (`~/.local/state/ocs/kubeconfigs`) silinir.
 
-Açık shell'ler (v1.2+) dosyanın değiştiğini fark eder ve bir sonraki `ocs` komutunda kendini yeniden yükler
+Açık shell'ler (v0.1.0+) dosyanın değiştiğini fark eder ve bir sonraki `ocs` komutunda kendini yeniden yükler
 (`✓ ocs updated: vX → vY`). Daha eski bir sürüm yüklü shell'lerde bir kez `source /usr/local/share/ocs/ocs.sh`
 (ya da `ocs reload`) gerekir. Hangi dosyanın kullanıldığını `ocs version` gösterir.
 
@@ -82,22 +82,23 @@ dev-01     | dev   | https://api.dev-01.example.com:6443    | login             
 ocs                      # interaktif seçici: ready durumu, kullanıcı ve sürüm ile (yazarak filtrele, ↑↓, Enter, Esc)
 ocs prod-ist             # doğrudan geçiş
 ocs stage                # benzersiz önek/alt metin eşleşmesi yeterli; birden fazla eşleşirse menü açılır
+ocs -m prod              # sadece adı regex ile eşleşen cluster'lar (grep -iE gibi); tek eşleşme varsa doğrudan geçer
 ocs -                    # önceki cluster'a dön (namespace'i de hatırlar)
 ocs ns                   # namespace seçici
 ocs ns myapp             # doğrudan namespace
-ocs ls                   # cluster listesi ve credential durumu
-ocs status               # tüm cluster'ların paralel kontrolü: /readyz, oc whoami, OCP versiyonu
+ocs ls [-m regex]        # cluster listesi ve credential durumu
+ocs status [-m regex]    # tüm cluster'ların paralel kontrolü: /readyz, oc whoami, OCP versiyonu
 ocs current              # aktif cluster, kullanıcı, namespace, KUBECONFIG
 ocs select stage         # geçişin uzun hâli (alias: use)
 ocs login dev-01         # kullanıcı adı ve şifre sorar (sertifika sorusu yok); sadece bu terminal
 ocs login                # aktif cluster'a (yoksa seçiciden seçilene) login
 ocs logout dev-01        # token'ı sunucuda iptal eder ve siler (ocs logout -a: bu oturumdaki tüm login'ler)
 ocs run prod-ist -- oc get nodes            # geçiş yapmadan tek komut çalıştır
-ocs each -e prod -- oc get clusterversion   # birden fazla cluster'da komut çalıştır (-m 'glob', -y)
+ocs each -e prod -- oc get clusterversion   # birden fazla cluster'da komut çalıştır (-m regex, -y)
 ocs shell stage-01       # cluster'a bağlı alt kabuk aç (exit ile geri dön)
 ocs off                  # bu kabukta cluster seçimini kaldır
 ocs edit [-s]            # kullanıcı (-s: sistem) config'ini düzenle
-ocs version / reload     # yüklü sürüm ve dosya yolu / bu shell'de yeniden yükle
+ocs version / reload     # yüklü sürüm ve dosya yolu / ocs'yi bu shell'e yeniden yükle (bash yeniden başlamaz)
 ```
 
 Tab tamamlama komutlar ve cluster isimleri için çalışır. `ocs.sh` doğrudan çalıştırılırsa
