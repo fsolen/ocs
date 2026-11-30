@@ -1,13 +1,53 @@
-"""Mock OpenShift API endpoints for the ocs demo: answers /readyz for every api.<cluster>.demo host."""
+"""Mock endpoints for the ocs demo.
 
+- /readyz (any path) for every api.<cluster>.demo host
+- mirror.demo: /pub/openshift-v4/clients/ocp/<ver>/openshift-{client,install}-linux-<ver>.tar.gz
+"""
+
+import io
+import re
+import tarfile
 from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
+
+MIRROR = re.compile(r'^/pub/openshift-v4/clients/ocp/(?P<ver>\d+\.\d+\.\d+)/'
+                    r'openshift-(?P<kind>client|install)-linux(?:-arm64)?-(?P=ver)\.tar\.gz$')
+
+
+def _tarball(files):
+    buf = io.BytesIO()
+    with tarfile.open(fileobj=buf, mode='w:gz') as tar:
+        for name, body, mode in files:
+            data = body.encode()
+            info = tarfile.TarInfo(name)
+            info.size = len(data)
+            info.mode = mode
+            tar.addfile(info, io.BytesIO(data))
+    return buf.getvalue()
+
+
+def _mirror(ver, kind):
+    if kind == 'client':
+        # wraps the demo's mock oc, reporting the downloaded client version
+        oc = f'#!/bin/sh\nOCS_MOCK_CLIENT={ver} exec /usr/bin/oc "$@"\n'
+        return _tarball([('oc', oc, 0o755), ('kubectl', oc, 0o755), ('README.md', 'mock\n', 0o644)])
+    inst = (f'#!/bin/sh\necho "openshift-install {ver} (mock)"\n'
+            'case "$1 $2" in "create cluster"|"create manifests"|"create ignition-configs"|"agent create")'
+            ' echo "INFO mock: $* — nothing is installed in the demo";; esac\n')
+    return _tarball([('openshift-install', inst, 0o755), ('README.md', 'mock\n', 0o644)])
 
 
 class Handler(BaseHTTPRequestHandler):
     def do_GET(self):  # noqa: N802
-        body = b'ok'
+        m = MIRROR.match(self.path)
+        if m:
+            body, ctype = _mirror(m['ver'], m['kind']), 'application/gzip'
+        elif self.path.startswith('/pub/'):
+            self.send_error(404)
+            return
+        else:
+            body, ctype = b'ok', 'text/plain'
         self.send_response(200)
-        self.send_header('Content-Type', 'text/plain')
+        self.send_header('Content-Type', ctype)
         self.send_header('Content-Length', str(len(body)))
         self.end_headers()
         self.wfile.write(body)

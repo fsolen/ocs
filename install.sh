@@ -5,8 +5,12 @@
 #   sudo ./install.sh -s    system-wide       (/usr/local/share/ocs + /etc/profile.d + /etc/ocs)
 #   ./install.sh -u [-s]    uninstall
 #
-# Everything is (re)installed and repaired except cluster configs: /etc/ocs/clusters.conf
-# and ~/.config/ocs/clusters.conf are only created when missing.
+# Everything is (re)installed and repaired except configs: /etc/ocs/clusters.conf, /etc/ocs/backup.env
+# and ~/.config/ocs/clusters.conf are only created when missing. Cluster folders are never touched,
+# except for group/permission repairs of the root.
+#
+# System install also prepares the cluster folder root (OCS_ROOT, default /opt/openshift) shared by
+# group OCS_GROUP (default ocp-admins) as a git repo, and the daily etcd backup timer.
 #
 set -euo pipefail
 
@@ -81,10 +85,24 @@ check_bash() {
 }
 
 # ------------------------------------------------------------- uninstall ---
+ROOT_DIR=${OCS_ROOT:-/opt/openshift}
+GROUP=${OCS_GROUP:-ocp-admins}
+UNIT_DIR=/etc/systemd/system
+
 if [[ $ACTION == uninstall ]]; then
     rm -rf -- "$LIB_DIR"
     [[ -L $BIN || -f $BIN ]] && rm -f -- "$BIN"
-    if [[ $MODE == system ]]; then rm -f -- "$HOOK"; else strip_hook "$HOOK"; fi
+    if [[ $MODE == system ]]; then
+        rm -f -- "$HOOK"
+        if [[ -f $UNIT_DIR/ocs-etcd-backup.timer ]]; then
+            systemctl disable --now ocs-etcd-backup.timer >/dev/null 2>&1 || true
+            rm -f -- "$UNIT_DIR"/ocs-etcd-backup.{service,timer}
+            systemctl daemon-reload >/dev/null 2>&1 || true
+        fi
+        ok "cluster folders kept: $ROOT_DIR"
+    else
+        strip_hook "$HOOK"
+    fi
     ok "ocs removed (config kept: $CONF)"
     exit 0
 fi
@@ -122,6 +140,96 @@ else
     strip_hook "$HOOK"
     printf '\n%s\n%s\n' "$MARK" "$SOURCE_LINE" >>"$HOOK"
     ok "hook $HOOK"
+fi
+
+# ------------------------------------------------- cluster folders (system) ---
+has_group() { if command -v getent >/dev/null 2>&1; then getent group "$1" >/dev/null; else grep -q "^$1:" /etc/group; fi; }
+group_members() { { getent group "$1" 2>/dev/null || grep "^$1:" /etc/group; } | head -1 | cut -d: -f4; }
+
+if [[ $MODE == system ]]; then
+    if ! has_group "$GROUP"; then
+        if command -v groupadd >/dev/null 2>&1; then groupadd "$GROUP"; else addgroup "$GROUP" >/dev/null; fi
+        fix "created group $GROUP (add admins: usermod -aG $GROUP <user>)"
+    else
+        ok "group $GROUP: $(group_members "$GROUP")"
+    fi
+    install -d -o root -g "$GROUP" -m 2770 "$ROOT_DIR"
+    chgrp "$GROUP" "$ROOT_DIR" && chmod 2770 "$ROOT_DIR"
+    OCS_ROOT=$ROOT_DIR OCS_GROUP=$GROUP "$LIB" root-init || warn "root-init failed"
+    for p in "$ROOT_DIR/.git" "$ROOT_DIR/.gitignore" "$ROOT_DIR/tools"; do
+        if [[ -e $p ]]; then chgrp -R "$GROUP" "$p" && chmod -R g+rwX,o-rwx "$p"; fi
+    done
+    [[ -d $ROOT_DIR/.git ]] && find "$ROOT_DIR/.git" "$ROOT_DIR/tools" -type d -exec chmod g+s {} + 2>/dev/null
+    if command -v git >/dev/null 2>&1; then
+        # folders are written by several people: git must not refuse the repo ("dubious ownership")
+        if ! git config --system --get-all safe.directory 2>/dev/null | grep -qxF "$ROOT_DIR"; then
+            git config --system --add safe.directory "$ROOT_DIR"
+        fi
+        ok "cluster folders $ROOT_DIR (git repo, group $GROUP)"
+    else
+        warn "git not installed: $ROOT_DIR is not versioned (dnf install git, then re-run)"
+    fi
+
+    # daily etcd backup timer
+    if [[ ! -e /etc/ocs/backup.env ]]; then
+        install -d -m 0755 /etc/ocs
+        cat >/etc/ocs/backup.env <<'ENVEOF'
+# ocs etcd backup timer settings (ocs-etcd-backup.service)
+# Backups go to $OCS_BACKUP_ROOT/<cluster>/etcd/<timestamp>; empty = /opt/openshift/<cluster>/backup/etcd
+OCS_BACKUP_ROOT=
+OCS_BACKUP_KEEP=30
+ENVEOF
+        fix "created /etc/ocs/backup.env"
+    else
+        ok "config /etc/ocs/backup.env (kept)"
+    fi
+    bro=$(sed -n 's/^OCS_BACKUP_ROOT=//p' /etc/ocs/backup.env | tr -d "\"'")
+    if [[ -n $bro ]]; then
+        if [[ -d $bro ]] && t=$(mktemp -p "$bro" .ocs-write-test.XXXX 2>/dev/null); then
+            rm -f "$t"
+            ok "backup root $bro writable"
+        else
+            warn "backup root $bro missing or not writable by root (NFS root_squash?): the timer runs as root"
+        fi
+    fi
+    if [[ -d $UNIT_DIR ]]; then
+        cat >"$UNIT_DIR/ocs-etcd-backup.service" <<UNITEOF
+[Unit]
+Description=ocs: etcd backup of all OpenShift clusters in $ROOT_DIR
+Wants=network-online.target
+After=network-online.target
+
+[Service]
+Type=oneshot
+Environment=HOME=/root OCS_ROOT=$ROOT_DIR OCS_GROUP=$GROUP NO_COLOR=1
+EnvironmentFile=-/etc/ocs/backup.env
+ExecStart=$BIN backup etcd --all
+Nice=10
+UNITEOF
+        cat >"$UNIT_DIR/ocs-etcd-backup.timer" <<'UNITEOF'
+[Unit]
+Description=Daily ocs etcd backup
+
+[Timer]
+OnCalendar=daily
+RandomizedDelaySec=30min
+Persistent=true
+
+[Install]
+WantedBy=timers.target
+UNITEOF
+        if [[ -d /run/systemd/system ]]; then
+            if systemctl daemon-reload && systemctl enable --now ocs-etcd-backup.timer >/dev/null 2>&1; then
+                ok "timer ocs-etcd-backup.timer enabled (systemctl list-timers ocs-etcd-backup.timer)"
+            else
+                warn "could not enable ocs-etcd-backup.timer"
+            fi
+        else
+            warn "systemd not running: units written to $UNIT_DIR, timer not enabled"
+        fi
+    else
+        warn "no systemd ($UNIT_DIR missing): daily etcd backup timer not installed; use cron: ocs backup etcd --all"
+    fi
 fi
 
 # --------------------------------------------------------------- repairs ---

@@ -1,0 +1,72 @@
+#!/bin/bash
+#
+# Mock `ssh` for the ocs demo: pretends to reach RHCOS nodes as core@<ip>.
+# Node "disks" live in /var/tmp/mocknodes/<ip>/.
+#
+key='' kh='' target='' args=()
+while (($#)); do
+    # like ssh: everything after the destination is the remote command
+    [[ -n $target ]] && { args+=("$1"); shift; continue; }
+    case $1 in
+        -i) key=$2; shift ;;
+        -o) [[ $2 == UserKnownHostsFile=* ]] && kh=${2#*=}; shift ;;
+        -p | -l | -F | -J) shift ;;
+        -[46AaCfGgKkMNnqsTtVvXxYy]*) ;;
+        *) target=$1 ;;
+    esac
+    shift
+done
+[[ -n $target ]] || { echo "usage: ssh [options] destination [command]" >&2; exit 255; }
+ip=${target#*@}
+
+if [[ -n $key ]]; then
+    [[ -r $key ]] || { echo "Warning: Identity file $key not accessible: No such file or directory." >&2; exit 255; }
+    perm=$(stat -c %a "$key")
+    if [[ $perm != 600 && $perm != 400 ]]; then
+        echo "@@@@@@@@@@@@@@@@@@@@@@@@@@@@@@@@@@@@@@@@@@@@@@@@@@@@@@@@@@@" >&2
+        echo "@         WARNING: UNPROTECTED PRIVATE KEY FILE!          @" >&2
+        echo "@@@@@@@@@@@@@@@@@@@@@@@@@@@@@@@@@@@@@@@@@@@@@@@@@@@@@@@@@@@" >&2
+        echo "Permissions 0$perm for '$key' are too open." >&2
+        echo "core@$ip: Permission denied (publickey)." >&2
+        exit 255
+    fi
+else
+    echo "core@$ip: Permission denied (publickey)." >&2
+    exit 255
+fi
+[[ $ip =~ ^10\.[0-9]+\.0\.[0-9]+$ ]] || { echo "ssh: connect to host $ip port 22: No route to host" >&2; exit 255; }
+if [[ -n $kh ]] && ! grep -q "^$ip " "$kh" 2>/dev/null; then
+    echo "$ip ssh-ed25519 AAAAC3NzaC1lZDI1NTE5AAAAImockhostkey" >>"$kh" 2>/dev/null &&
+        echo "Warning: Permanently added '$ip' (ED25519) to the list of known hosts." >&2
+fi
+
+root=/var/tmp/mocknodes/$ip
+mkdir -p "$root" 2>/dev/null
+cmd="${args[*]}"
+if [[ -z $cmd ]]; then
+    echo "Red Hat Enterprise Linux CoreOS 418.94 (mock)"
+    echo "  Part of OpenShift 4.18, RHCOS is a Kubernetes-native operating system"
+    echo "[core@$ip ~]\$ (mock session, closing)"
+    exit 0
+fi
+set -- "${args[@]}"
+[[ $1 == sudo ]] && shift
+case $1 in
+    /usr/local/bin/cluster-backup.sh)
+        d=$root$2
+        mkdir -p "$d" && ts=$(date +%Y-%m-%d_%H%M%S)
+        echo "Certificate /etc/kubernetes/static-pod-certs/configmaps/etcd-all-bundles/server-ca.crt is missing. Checking in different directory"
+        echo "found latest kube-apiserver: /etc/kubernetes/static-pod-resources/kube-apiserver-pod-12"
+        head -c 2097152 /dev/urandom >"$d/snapshot_$ts.db"
+        tar -czf "$d/static_kuberesources_$ts.tar.gz" -C /etc hostname 2>/dev/null
+        echo "{\"hash\":3866667823,\"revision\":31407,\"totalKey\":12828,\"totalSize\":2097152}"
+        echo "snapshot db and kube resources are successfully saved to $2"
+        ;;
+    tar) # tar -cz -C <dir> <name>
+        shift
+        [[ $1 == -cz ]] || { echo "mock ssh: unsupported tar $*" >&2; exit 1; }
+        tar -cz -C "$root$3" "$4"
+        ;;
+    rm) shift; [[ $1 == -rf ]] && rm -rf "${root:?}$2" ;;
+    *) echo "[core@$ip] mock: '$cmd' executed" ;;
+esac

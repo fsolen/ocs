@@ -1,5 +1,5 @@
 #!/usr/bin/env bash
-# shellcheck disable=SC2030,SC2031
+# shellcheck disable=SC2030,SC2031,SC2012,SC2029,SC2015,SC2001
 #
 # ocs - OpenShift Cluster Switcher
 #
@@ -43,6 +43,13 @@ _OCS_SELF_MTIME=$(_ocs_mtime "$_OCS_SELF")
 : "${OCS_LOGIN_USER:=}"      # default answer for the `ocs login` username prompt
 : "${OCS_LOGOUT_ON_EXIT:=1}" # revoke this session's login tokens on the server when the session ends
 : "${OCS_PROMPT_USER:=1}"    # show the authenticated user in the prompt badge
+: "${OCS_ROOT:=/opt/openshift}"   # cluster folders: <root>/<cluster>/{install,auth,ssh,manifests,...}
+: "${OCS_GROUP:=ocp-admins}"      # group sharing the cluster folders
+: "${OCS_PATH_TOOLS:=1}"          # put <cluster>/bin (oc/openshift-install of its version) first in PATH
+: "${OCS_MIRROR:=https://mirror.openshift.com/pub/openshift-v4/clients/ocp}"
+: "${OCS_RELEASE_IMAGE:=quay.io/openshift-release-dev/ocp-release}"
+: "${OCS_BACKUP_ROOT:=}"          # etcd backups: <root>/<cluster>/etcd/<ts> (empty: <cluster folder>/backup)
+: "${OCS_BACKUP_KEEP:=30}"        # etcd backups kept per cluster
 
 # ---------------------------------------------------------------- helpers ---
 
@@ -128,8 +135,8 @@ _ocs_badge() { # env [width]
 #               or empty / "login" => no static credentials, `ocs login` (per terminal session)
 
 _ocs_load() {
-    local quiet=${1:-} f line name env api kc desc i idx
-    _OCS_N=() _OCS_E=() _OCS_A=() _OCS_K=() _OCS_D=()
+    local quiet=${1:-} f line name env api kc desc i idx dir
+    _OCS_N=() _OCS_E=() _OCS_A=() _OCS_K=() _OCS_D=() _OCS_R=()
     for f in "$OCS_SYSTEM_CONFIG" "$OCS_USER_CONFIG"; do
         [[ -r $f ]] || continue
         while IFS= read -r line || [[ -n $line ]]; do
@@ -149,16 +156,20 @@ _ocs_load() {
                 continue
             fi
             [[ $api == *://* ]] || api="https://$api"
+            dir=''
+            [[ -d $OCS_ROOT/$name ]] && dir=$OCS_ROOT/$name
             # shellcheck disable=SC2088
             case $kc in
                 login) kc='' ;;
                 '~' | '~/'*) kc=$HOME${kc#\~} ;;
+                # empty column: the cluster folder's installer kubeconfig, else login mode
+                '') [[ -n $dir && -e $dir/auth/kubeconfig ]] && kc=$dir/auth/kubeconfig ;;
             esac
             idx=${#_OCS_N[@]}
             for i in "${!_OCS_N[@]}"; do
                 [[ ${_OCS_N[i]} == "$name" ]] && { idx=$i; break; }
             done
-            _OCS_N[idx]=$name _OCS_E[idx]=$env _OCS_A[idx]=$api _OCS_K[idx]=$kc _OCS_D[idx]=$desc
+            _OCS_N[idx]=$name _OCS_E[idx]=$env _OCS_A[idx]=$api _OCS_K[idx]=$kc _OCS_D[idx]=$desc _OCS_R[idx]=$dir
         done <"$f"
     done
     if ((${#_OCS_N[@]} == 0)) && [[ -z $quiet ]]; then
@@ -212,12 +223,12 @@ _ocs_src_kc() {
 # exact/prefix/substring match on the cluster name; picker (pre-filtered) when ambiguous
 # Keep only clusters whose name matches REGEX (case-insensitive, like `grep -iE`).
 _ocs_filter() { # regex
-    local re=${1,,} i fn=() fe=() fa=() fk=() fd=()
+    local re=${1,,} i fn=() fe=() fa=() fk=() fd=() fr=()
     for i in "${!_OCS_N[@]}"; do
         [[ ${_OCS_N[i],,} =~ $re ]] || continue
-        fn+=("${_OCS_N[i]}") fe+=("${_OCS_E[i]}") fa+=("${_OCS_A[i]}") fk+=("${_OCS_K[i]}") fd+=("${_OCS_D[i]}")
+        fn+=("${_OCS_N[i]}") fe+=("${_OCS_E[i]}") fa+=("${_OCS_A[i]}") fk+=("${_OCS_K[i]}") fd+=("${_OCS_D[i]}") fr+=("${_OCS_R[i]}")
     done
-    _OCS_N=("${fn[@]}") _OCS_E=("${fe[@]}") _OCS_A=("${fa[@]}") _OCS_K=("${fk[@]}") _OCS_D=("${fd[@]}")
+    _OCS_N=("${fn[@]}") _OCS_E=("${fe[@]}") _OCS_A=("${fa[@]}") _OCS_K=("${fk[@]}") _OCS_D=("${fd[@]}") _OCS_R=("${fr[@]}")
     ((${#_OCS_N[@]})) || { _ocs_err "no cluster name matches '$1'"; return 1; }
 }
 
@@ -471,6 +482,7 @@ _ocs_use() { # index [noconfirm]
 
     [[ -n ${OCS_CLUSTER:-} && $OCS_CLUSTER != "$name" ]] && OCS_PREV=$OCS_CLUSTER
     export KUBECONFIG=$kc OCS_CLUSTER=$name OCS_ENV=$env OCS_API=$api
+    _ocs_path_set "${_OCS_R[i]}"
     _OCS_NS_KC=''
     _ocs_mkdir "$OCS_STATE_DIR" && printf '%s\n' "$name" >"$OCS_STATE_DIR/last"
     _ocs_audit switch "$name"
@@ -542,6 +554,7 @@ _ocs_prev() {
 _ocs_off() {
     [[ -n ${OCS_CLUSTER:-} ]] && OCS_PREV=$OCS_CLUSTER
     unset OCS_CLUSTER OCS_ENV OCS_API OCS_WHO
+    _ocs_path_set ''
     if [[ $OCS_GUARD == 1 ]]; then export KUBECONFIG=/dev/null; else unset KUBECONFIG; fi
     _OCS_PS1=''
     _ocs_ok "no cluster selected"
@@ -707,6 +720,9 @@ _ocs_current() {
         printf '%s\n' "$OCS_CLUSTER"
     fi
     printf '   %sKUBECONFIG=%s%s\n' "$_oc_d" "$KUBECONFIG" "$_oc_0" >&2
+    [[ -n ${i:-} && -n ${_OCS_R[i]} ]] && printf '   %sfolder    =%s%s\n' "$_oc_d" "${_OCS_R[i]}" "$_oc_0" >&2
+    [[ -n ${OCS_BIN:-} ]] && printf '   %stools     =%s (%s)%s\n' "$_oc_d" "$OCS_BIN" "$(oc version --client 2>/dev/null | head -1)" "$_oc_0" >&2
+    return 0
 }
 
 # Parallel health/identity probe of all clusters -> _OCS_ST[i] (formatted status columns)
@@ -855,6 +871,803 @@ _ocs_shell() { # [query]  -> isolated subshell bound to a cluster
     )
 }
 
+# --------------------------------------------------------- cluster folders ---
+#
+# <OCS_ROOT>/<cluster>/
+#   install/    install-config.yaml (placeholders for secrets), agent-config.yaml, openshift/, method, version  [git]
+#   secrets/    pull-secret.json, values.env ({{KEY}} values for install/*)                                    [no git]
+#   workdir/    openshift-install --dir (state, ignition, logs)                                                [no git]
+#   auth/       kubeconfig, kubeadmin-password                                                                 [no git]
+#   ssh/        id_ed25519 (core@nodes), known_hosts                                                           [no git]
+#   manifests/  day-2 manifests for `ocs apply` (mcp/ mc/ operators/ network/)                                [git]
+#   bin ->      ../tools/<version> (oc, openshift-install of the cluster version)                             [no git]
+#   backup/     etcd/<timestamp>/ (unless OCS_BACKUP_ROOT is set)                                              [no git]
+
+_OCS_SUBDIRS=(install install/openshift secrets workdir auth ssh manifests manifests/mcp manifests/mc
+    manifests/operators manifests/network backup)
+
+# cluster from the argument, the current shell or the picker -> REPLY index
+_ocs_target() { # [query]
+    if [[ -n ${1:-} ]]; then _ocs_resolve "$1"; return; fi
+    if [[ -n ${OCS_CLUSTER:-} ]] && _ocs_find "$OCS_CLUSTER"; then return 0; fi
+    _ocs_pick_cluster ""
+}
+
+# same, but the cluster must have a folder -> REPLY index ('' if not in clusters.conf), _T_DIR folder
+_ocs_target_dir() { # [query]
+    local i
+    # a folder that is not (yet) in clusters.conf, e.g. right after `ocs init`
+    if [[ -n ${1:-} && $1 != */* && -d $OCS_ROOT/$1 ]]; then
+        _T_DIR=$OCS_ROOT/$1 REPLY=''
+        for i in "${!_OCS_N[@]}"; do [[ ${_OCS_N[i]} == "$1" ]] && REPLY=$i; done
+        return 0
+    fi
+    _ocs_target "${1:-}" || return 1
+    _T_DIR=${_OCS_R[$REPLY]}
+    [[ -n $_T_DIR ]] && return 0
+    if [[ -d $OCS_ROOT && ! -x $OCS_ROOT ]]; then
+        _ocs_err "no access to $OCS_ROOT: ask an admin to add you to group $OCS_GROUP (usermod -aG $OCS_GROUP $USER)"
+        return 1
+    fi
+    _ocs_err "${_OCS_N[$REPLY]} has no folder ($OCS_ROOT/${_OCS_N[$REPLY]}); create one: ocs init / ocs migrate"
+    return 1
+}
+
+_ocs_path_set() { # cluster-folder | ''
+    local p=":$PATH:"
+    [[ -n ${OCS_BIN:-} ]] && p=${p//":$OCS_BIN:"/:}
+    p=${p#:}; p=${p%:}
+    OCS_BIN=''
+    if [[ $OCS_PATH_TOOLS == 1 && -n $1 && -d $1/bin ]]; then
+        OCS_BIN=$1/bin
+        p="$OCS_BIN:$p"
+    elif [[ -n $1 && -L $1/bin ]]; then
+        _ocs_warn "tools $(readlink "$1/bin") missing → ocs tools $(cat "$1/install/version" 2>/dev/null)"
+    fi
+    export PATH=$p OCS_BIN
+    hash -r
+}
+
+_ocs_has_group() {
+    if command -v getent >/dev/null 2>&1; then getent group "$1" >/dev/null; else grep -q "^$1:" /etc/group; fi
+}
+
+# group-share a folder: setgid dirs 2770, files g+rw, no access for others (own files only unless root)
+_ocs_perms_dir() { # dir
+    local d=$1 own=() left
+    _ocs_has_group "$OCS_GROUP" || { _ocs_warn "group $OCS_GROUP does not exist (sudo ./install.sh -s)"; return 1; }
+    ((EUID)) && own=(-user "$(id -u)")
+    find "$d" "${own[@]}" -exec chgrp -h "$OCS_GROUP" {} + 2>/dev/null
+    find "$d" "${own[@]}" -type d -exec chmod 2770 {} + 2>/dev/null
+    find "$d" "${own[@]}" -type f -exec chmod g+rw,o-rwx {} + 2>/dev/null
+    left=$(find "$d" ! -group "$OCS_GROUP" 2>/dev/null | wc -l)
+    if ((left)); then
+        _ocs_warn "$d: $left file(s) owned by other users still need fixing: sudo ocs fix-perms ${d##*/}"
+        return 1
+    fi
+    return 0
+}
+
+_ocs_fix_perms() { # [cluster | --all]
+    local i rc=0 n=0
+    _ocs_load || return 1
+    if [[ ${1:-} == --all ]]; then
+        for i in "$OCS_ROOT/.git" "$OCS_ROOT/tools"; do
+            [[ -d $i ]] && { _ocs_perms_dir "$i" || rc=1; }
+        done
+        for i in "${!_OCS_N[@]}"; do
+            [[ -n ${_OCS_R[i]} ]] || continue
+            _ocs_perms_dir "${_OCS_R[i]}" || rc=1
+            ((n++))
+        done
+    else
+        _ocs_target_dir "${1:-}" || return 1
+        _ocs_perms_dir "$_T_DIR" || rc=1
+        n=1
+    fi
+    ((rc)) || _ocs_ok "permissions fixed on $n folder(s) (group $OCS_GROUP)"
+    return $rc
+}
+
+_ocs_cd() { # [cluster] [subdir]
+    _ocs_load || return 1
+    _ocs_target_dir "${1:-}" || return 1
+    local d=$_T_DIR${2:+/$2}
+    [[ -d $d ]] || { _ocs_err "no such folder: $d"; return 1; }
+    if [[ -n ${_OCS_EXEC:-} ]]; then printf '%s\n' "$d"; else cd -- "$d" || return; fi
+}
+
+_ocs_dir() { # [cluster]
+    _ocs_load || return 1
+    _ocs_target_dir "${1:-}" || return 1
+    printf '%s\n' "$_T_DIR"
+}
+
+# ---------------------------------------------------------------------- git ---
+
+_ocs_gitignore() {
+    cat <<'EOF'
+# ocs: secrets and generated files never go to git
+*/secrets/
+*/auth/
+*/ssh/
+*/workdir/
+*/workdir.*/
+*/backup/
+*/bin
+tools/
+*.kubeconfig
+EOF
+}
+
+_ocs_precommit() {
+    cat <<'EOF'
+#!/bin/sh
+# ocs: refuse commits that contain secrets
+added=$(git diff --cached -U0 --no-color | grep '^+' | grep -v '^+++')
+bad=$(printf '%s\n' "$added" | grep -nE '"auths"[[:space:]]*:|BEGIN [A-Z ]*PRIVATE KEY|client-key-data|kubeadmin|[Tt]oken[[:space:]]*:')
+pw=$(printf '%s\n' "$added" | grep -nE '(password|pullSecret)[[:space:]]*:' | grep -vE '\{\{[A-Z0-9_]+\}\}')
+if [ -n "$bad$pw" ]; then
+    echo "ocs pre-commit: staged changes look like they contain secrets:" >&2
+    printf '%s\n%s\n' "$bad" "$pw" | grep . | cut -c1-80 | sed 's/^/   /' >&2
+    echo "Put secrets in <cluster>/secrets/ and use {{PLACEHOLDERS}} (or commit with --no-verify)." >&2
+    exit 1
+fi
+EOF
+}
+
+# create OCS_ROOT as a git repo with .gitignore and the secret-blocking hook (idempotent)
+_ocs_root_init() {
+    local r=$OCS_ROOT
+    [[ -d $r ]] || { _ocs_err "$r does not exist (sudo ./install.sh -s)"; return 1; }
+    [[ -f $r/.gitignore ]] || _ocs_gitignore >"$r/.gitignore"
+    mkdir -p "$r/tools"
+    command -v git >/dev/null 2>&1 || { _ocs_warn "git not installed: folders are not versioned"; return 0; }
+    if [[ ! -d $r/.git ]]; then
+        git -C "$r" init -q --shared=group || return 1
+    fi
+    _ocs_precommit >"$r/.git/hooks/pre-commit"
+    # shellcheck disable=SC2016
+    printf '%s\n' '#!/bin/sh' \
+        '# ocs: git ignores core.sharedRepository for some files (COMMIT_EDITMSG, ...): keep .git group-writable' \
+        'find "$(git rev-parse --git-dir)" -user "$(id -u)" ! -perm -g+w -exec chmod g+w {} + 2>/dev/null' \
+        'exit 0' >"$r/.git/hooks/post-commit"
+    chmod 0775 "$r/.git/hooks/pre-commit" "$r/.git/hooks/post-commit"
+}
+
+_ocs_git_add() { # cluster-folder
+    command -v git >/dev/null 2>&1 && [[ -d $OCS_ROOT/.git ]] || return 0
+    git -C "$OCS_ROOT" add -- "${1#"$OCS_ROOT"/}/install" "${1#"$OCS_ROOT"/}/manifests" 2>/dev/null
+    _ocs_info "staged in git: ${1##*/}/install ${1##*/}/manifests  (commit: git -C $OCS_ROOT commit)"
+}
+
+# --------------------------------------------------------------------- init ---
+
+_ocs_tpl_install_config() { # name domain method pubkey
+    local name=$1 dom=$2 m=$3 pub=$4 cp=3 wk=2 plat
+    case $m in sno) cp=1 wk=0 ;; upi) wk=0 ;; esac
+    cat <<EOF
+apiVersion: v1
+baseDomain: $dom
+metadata:
+  name: $name
+networking:
+  networkType: OVNKubernetes
+  machineNetwork:
+  - cidr: 10.0.0.0/24            # TODO
+  clusterNetwork:
+  - cidr: 10.128.0.0/14
+    hostPrefix: 23
+  serviceNetwork:
+  - 172.30.0.0/16
+controlPlane:
+  name: master
+  replicas: $cp
+compute:
+- name: worker
+  replicas: $wk
+EOF
+    if [[ $m == ipi ]]; then
+        cat <<'EOF'
+platform:
+  baremetal:
+    apiVIPs:
+    - 10.0.0.5                   # TODO
+    ingressVIPs:
+    - 10.0.0.6                   # TODO
+    provisioningNetwork: Disabled
+    hosts:
+    - name: master-0             # TODO: one entry per host
+      role: master
+      bmc:
+        address: redfish-virtualmedia://10.0.1.10/redfish/v1/Systems/1
+        username: '{{BMC_USER}}'
+        password: '{{BMC_PASSWORD}}'
+        disableCertificateVerification: true
+      bootMACAddress: 00:00:00:00:00:00
+      rootDeviceHints:
+        deviceName: /dev/sda
+EOF
+    else
+        plat='platform:'$'\n''  none: {}'
+        printf '%s\n' "$plat"
+    fi
+    printf "pullSecret: '{{PULL_SECRET}}'\nsshKey: '%s'\n" "$pub"
+}
+
+_ocs_tpl_agent_config() { # name
+    cat <<EOF
+apiVersion: v1beta1
+kind: AgentConfig
+metadata:
+  name: $1
+rendezvousIP: 10.0.0.10          # TODO
+hosts:
+- hostname: master-0
+  role: master
+  interfaces:
+  - name: eno1
+    macAddress: 00:00:00:00:00:00   # TODO
+  rootDeviceHints:
+    deviceName: /dev/sda
+EOF
+}
+
+_ocs_init() { # name [--method ipi|upi|assisted|sno] [--version x.y.z] [--env e] [--domain d] [--desc text]
+    local name='' m=ipi ver='' env=dev dom=example.com desc='' d sub pub
+    while (($#)); do
+        case $1 in
+            --method | -t) m=$2; shift ;;
+            --version) ver=$2; shift ;;
+            --env | -e) env=$2; shift ;;
+            --domain) dom=$2; shift ;;
+            --desc) desc=$2; shift ;;
+            -*) _ocs_err "unknown option $1"; return 2 ;;
+            *) name=$1 ;;
+        esac
+        shift
+    done
+    [[ $name =~ ^[a-z0-9]([a-z0-9-]*[a-z0-9])?$ ]] || {
+        _ocs_err "usage: ocs init <name> [--method ipi|upi|assisted|sno] [--version x.y.z] [--env prod] [--domain example.com] [--desc text]"
+        _ocs_err "name must be a DNS label (lowercase letters, digits, -)"; return 2; }
+    case $m in ipi | upi | assisted | sno) ;; *) _ocs_err "method must be ipi, upi, assisted or sno"; return 2 ;; esac
+    [[ -z $ver || $ver =~ ^[0-9]+\.[0-9]+\.[0-9]+ ]] || { _ocs_err "bad version '$ver'"; return 2; }
+    command -v ssh-keygen >/dev/null 2>&1 || { _ocs_err "ssh-keygen not found"; return 1; }
+    d=$OCS_ROOT/$name
+    [[ -e $d ]] && { _ocs_err "$d already exists"; return 1; }
+    [[ -d $OCS_ROOT && -w $OCS_ROOT ]] || {
+        _ocs_err "$OCS_ROOT missing or not writable: run sudo ./install.sh -s and join group $OCS_GROUP (newgrp $OCS_GROUP)"
+        return 1; }
+
+    (
+        umask 007
+        for sub in "${_OCS_SUBDIRS[@]}"; do mkdir -p "$d/$sub" || exit 1; done
+        for sub in install/openshift manifests/mcp manifests/mc manifests/operators manifests/network; do
+            : >"$d/$sub/.gitkeep"
+        done
+        printf '%s\n' "$m" >"$d/install/method"
+        if [[ -n $ver ]]; then
+            printf '%s\n' "$ver" >"$d/install/version"
+            ln -s "../tools/$ver" "$d/bin"
+        fi
+        ssh-keygen -q -t ed25519 -N '' -C "core@$name" -f "$d/ssh/id_ed25519" || exit 1
+        : >"$d/ssh/known_hosts"
+        cat >"$d/secrets/values.env" <<'EOF'
+# Values for {{PLACEHOLDERS}} in install/*.yaml (rendered by `ocs prepare`). Never committed.
+# PULL_SECRET comes from secrets/pull-secret.json (https://console.redhat.com/openshift/install/pull-secret)
+BMC_USER=
+BMC_PASSWORD=
+EOF
+    ) || { _ocs_err "could not create $d"; rm -rf -- "$d"; return 1; }
+
+    pub=$(<"$d/ssh/id_ed25519.pub")
+    if [[ $m == assisted ]]; then
+        cat >"$d/install/README" <<EOF
+Assisted Installer cluster: installation runs from console.redhat.com / the assisted service.
+- put the cluster id into install/cluster-id
+- after install: download kubeconfig + kubeadmin-password into auth/
+- node ssh key (paste into the assisted UI): ssh/id_ed25519.pub
+EOF
+        : >"$d/install/cluster-id"
+    else
+        _ocs_tpl_install_config "$name" "$dom" "$m" "$pub" >"$d/install/install-config.yaml"
+        [[ $m == sno ]] && _ocs_tpl_agent_config "$name" >"$d/install/agent-config.yaml"
+    fi
+
+    _ocs_root_init >/dev/null 2>&1
+    _ocs_perms_dir "$d"
+    _ocs_git_add "$d"
+    _ocs_audit init "$name" "method=$m version=${ver:--}"
+    _ocs_ok "created $d ($m)"
+    cat >&2 <<EOF
+   next:
+     1. edit   $d/install/*.yaml  (TODO lines)
+     2. put    pull secret → $d/secrets/pull-secret.json, values → $d/secrets/values.env
+     3. tools  ocs tools ${ver:-<version>} $([[ $m == ipi ]] && echo "--baremetal $name") --use $name
+     4.        ocs prepare $name
+   clusters.conf line (ocs edit -s), kubeconfig column empty = $d/auth/kubeconfig:
+     $name | $env | https://api.$name.$dom:6443 | | ${desc:-$m cluster}
+EOF
+}
+
+# ------------------------------------------------------------------ prepare ---
+
+_ocs_render() { # src dst  ({{KEY}} -> value from _OCS_VALS)
+    local c k left
+    c=$(<"$1")
+    for k in "${!_OCS_VALS[@]}"; do c=${c//"{{$k}}"/"${_OCS_VALS[$k]}"}; done
+    left=$(grep -oE '\{\{[A-Z0-9_]+\}\}' <<<"$c" | sort -u | tr '\n' ' ')
+    [[ -z $left ]] || { _ocs_err "${1##*/}: no value for $left(secrets/values.env)"; return 1; }
+    (umask 007 && printf '%s\n' "$c" >"$2")
+}
+
+_ocs_prepare() { # [cluster] [--manifests] [--force]
+    local q='' mf=0 force=0 d m wd f k v line tool n=0
+    while (($#)); do
+        case $1 in
+            --manifests) mf=1 ;;
+            --force) force=1 ;;
+            -*) _ocs_err "unknown option $1"; return 2 ;;
+            *) q=$1 ;;
+        esac
+        shift
+    done
+    _ocs_load || return 1
+    _ocs_target_dir "$q" || return 1
+    d=$_T_DIR wd=$_T_DIR/workdir
+    m=$(cat "$d/install/method" 2>/dev/null)
+    m=${m:-ipi}
+    [[ $m == assisted ]] && { _ocs_err "${d##*/} is an Assisted Installer cluster: nothing to prepare"; return 1; }
+    tool=openshift-install
+    [[ $m == ipi ]] && tool=openshift-baremetal-install
+
+    if ((mf)); then
+        [[ -d $wd/openshift ]] || { _ocs_err "$wd/openshift missing: run '$tool create manifests --dir $wd' first"; return 1; }
+        for f in "$d"/install/openshift/*.yaml "$d"/install/openshift/*.yml; do
+            [[ -f $f ]] || continue
+            (umask 007 && cp -f -- "$f" "$wd/openshift/") && ((n++))
+        done
+        _ocs_ok "copied $n custom manifest(s) into $wd/openshift"
+        printf '   next: %s create cluster --dir %s\n' "$tool" "$wd" >&2
+        return 0
+    fi
+
+    if [[ -e $wd/.openshift_install_state.json || -e $wd/metadata.json ]]; then
+        ((force)) || { _ocs_err "$wd holds an installation (state/metadata). --force moves it aside to workdir.<timestamp>"; return 1; }
+        mv -- "$wd" "$wd.$(printf '%(%Y%m%d-%H%M%S)T' -1)" && mkdir -m 2770 "$wd" || return 1
+    fi
+
+    declare -gA _OCS_VALS=()
+    if [[ -r $d/secrets/pull-secret.json ]]; then
+        v=$(tr -d '\n\r' <"$d/secrets/pull-secret.json")
+        _OCS_VALS[PULL_SECRET]=$v
+    fi
+    if [[ -r $d/secrets/values.env ]]; then
+        while IFS= read -r line || [[ -n $line ]]; do
+            [[ $line =~ ^[[:space:]]*([A-Z0-9_]+)=(.*)$ ]] || continue
+            k=${BASH_REMATCH[1]} v=${BASH_REMATCH[2]}
+            [[ $v == \"*\" || $v == \'*\' ]] && v=${v:1:-1}
+            [[ -n $v ]] && _OCS_VALS[$k]=$v
+        done <"$d/secrets/values.env"
+    fi
+
+    for f in install-config.yaml agent-config.yaml; do
+        [[ -f $d/install/$f ]] || continue
+        _ocs_render "$d/install/$f" "$wd/$f" || return 1
+        ((n++))
+    done
+    ((n)) || { _ocs_err "no install/*.yaml in $d"; return 1; }
+    # keep a copy: openshift-install consumes (deletes) install-config.yaml
+    cp -f -- "$wd/install-config.yaml" "$d/secrets/install-config.rendered.yaml" 2>/dev/null
+    if [[ $m == sno ]] && compgen -G "$d/install/openshift/*.y*ml" >/dev/null; then
+        mkdir -p "$wd/openshift" && cp -f -- "$d"/install/openshift/*.y*ml "$wd/openshift/"
+    fi
+    _ocs_perms_dir "$wd" >/dev/null 2>&1
+    _ocs_audit prepare "${d##*/}"
+    _ocs_ok "rendered $n file(s) into $wd"
+    case $m in
+        sno) printf '   next: %s agent create image --dir %s\n' "$tool" "$wd" >&2 ;;
+        upi) printf '   next: %s create manifests --dir %s && ocs prepare %s --manifests && %s create ignition-configs --dir %s\n' \
+            "$tool" "$wd" "${d##*/}" "$tool" "$wd" >&2 ;;
+        *) printf '   next: %s create manifests --dir %s && ocs prepare %s --manifests && %s create cluster --dir %s\n' \
+            "$tool" "$wd" "${d##*/}" "$tool" "$wd" >&2 ;;
+    esac
+    printf '   after install: cp %s/auth/* %s/auth/   (ocs migrate does it too)\n' "$wd" "$d" >&2
+}
+
+# -------------------------------------------------------------------- tools ---
+
+_ocs_tools() { # [version] [--baremetal [cluster]] [--use cluster]
+    local ver='' bm=0 bmq='' use='' arch sfx dest tmp f img ps i d u
+    while (($#)); do
+        case $1 in
+            --baremetal) bm=1; [[ -n ${2:-} && $2 != -* ]] && { bmq=$2; shift; } ;;
+            --use) use=$2; shift ;;
+            -*) _ocs_err "unknown option $1"; return 2 ;;
+            *) ver=$1 ;;
+        esac
+        shift
+    done
+    if [[ -z $ver ]]; then
+        [[ -d $OCS_ROOT/tools ]] || { _ocs_info "no tools installed ($OCS_ROOT/tools)"; return 0; }
+        _ocs_load quiet
+        for dest in "$OCS_ROOT"/tools/*/; do
+            [[ -d $dest ]] || continue
+            ver=${dest%/}; ver=${ver##*/} u=''
+            for i in "${!_OCS_N[@]}"; do
+                [[ -n ${_OCS_R[i]} && $(readlink "${_OCS_R[i]}/bin" 2>/dev/null) == "../tools/$ver" ]] && u+=" ${_OCS_N[i]}"
+            done
+            printf '  %s%-10s%s %s%s%s %s\n' "$_oc_b" "$ver" "$_oc_0" "$_oc_d" \
+                "$(cd "$dest" && ls -1 | tr '\n' ' ')" "$_oc_0" "${u:+→$u}"
+        done
+        return 0
+    fi
+    [[ $ver =~ ^[0-9]+\.[0-9]+\.[0-9]+(-[a-z0-9.]+)?$ ]] || { _ocs_err "bad version '$ver' (e.g. 4.18.3)"; return 2; }
+    [[ -d $OCS_ROOT && -w $OCS_ROOT ]] || { _ocs_err "$OCS_ROOT not writable"; return 1; }
+    case $(uname -m) in
+        x86_64) sfx=linux arch=x86_64 ;;
+        aarch64 | arm64) sfx=linux-arm64 arch=aarch64 ;;
+        *) _ocs_err "unsupported architecture $(uname -m)"; return 1 ;;
+    esac
+    dest=$OCS_ROOT/tools/$ver
+    mkdir -p "$dest" || return 1
+    tmp=$(mktemp -d) || return 1
+    for f in openshift-client openshift-install; do
+        [[ $f == openshift-client && -x $dest/oc ]] && continue
+        [[ $f == openshift-install && -x $dest/openshift-install ]] && continue
+        _ocs_info "downloading $f $ver"
+        if ! curl -fsSL --retry 2 -o "$tmp/$f.tgz" "$OCS_MIRROR/$ver/$f-$sfx-$ver.tar.gz" || ! tar -xzf "$tmp/$f.tgz" -C "$dest"; then
+            _ocs_err "download failed: $OCS_MIRROR/$ver/$f-$sfx-$ver.tar.gz"
+            rm -rf -- "$tmp"; return 1
+        fi
+    done
+    rm -rf -- "$tmp" "$dest/README.md"
+    if ((bm)) && [[ ! -x $dest/openshift-baremetal-install ]]; then
+        _ocs_load || return 1
+        _ocs_target_dir "$bmq" || return 1
+        ps=$_T_DIR/secrets/pull-secret.json
+        [[ -r $ps ]] || { _ocs_err "pull secret needed for --baremetal: $ps"; return 1; }
+        img="$OCS_RELEASE_IMAGE:$ver-$arch"
+        _ocs_info "extracting openshift-baremetal-install from $img"
+        "$dest/oc" adm release extract --registry-config "$ps" --command=openshift-baremetal-install --to "$dest" "$img" ||
+            { _ocs_err "extract failed"; return 1; }
+    fi
+    _ocs_perms_dir "$dest" >/dev/null 2>&1
+    _ocs_ok "tools $ver: $(cd "$dest" && ls -1 | tr '\n' ' ')"
+    if [[ -n $use ]]; then
+        _ocs_load || return 1
+        _ocs_target_dir "$use" || return 1
+        d=$_T_DIR
+        ln -sfn "../tools/$ver" "$d/bin" && printf '%s\n' "$ver" >"$d/install/version"
+        _ocs_ok "${d##*/} uses tools $ver"
+        [[ ${OCS_CLUSTER:-} == "${d##*/}" ]] && _ocs_path_set "$d"
+    fi
+    return 0
+}
+
+# ---------------------------------------------------------------------- ssh ---
+
+_ocs_keyfile() { # cluster-folder -> REPLY (private key copy, 0600, owned by the caller)
+    local d=$1 k src='' dst
+    for k in id_ed25519 id_rsa id_ecdsa; do [[ -r $d/ssh/$k ]] && { src=$d/ssh/$k; break; }; done
+    [[ -n $src ]] || { _ocs_err "no readable ssh key in $d/ssh (id_ed25519 / id_rsa)"; return 1; }
+    dst="$OCS_RUNTIME_DIR/${OCS_SESSION:-${BASHPID:-$$}}/ssh/${d##*/}.key"
+    _ocs_mkdir "${dst%/*}" || return 1
+    if [[ ! -s $dst || $src -nt $dst ]]; then
+        (umask 077 && cp -f -- "$src" "$dst" && chmod 0600 "$dst") || return 1
+    fi
+    REPLY=$dst
+}
+
+_ocs_ssh_opts() { # cluster-folder key -> _SSH_OPTS
+    _SSH_OPTS=(-i "$2" -o IdentitiesOnly=yes -o BatchMode=no -o StrictHostKeyChecking=accept-new
+        -o UserKnownHostsFile="$1/ssh/known_hosts" -o ConnectTimeout=10)
+}
+
+# nodes of the current cluster -> _NODE_N / _NODE_R (roles) / _NODE_S (status) / _NODE_IP
+_ocs_nodes() { # [label-selector]
+    local n s r a v ip rest
+    _NODE_N=() _NODE_R=() _NODE_S=() _NODE_IP=()
+    while read -r n s r a v ip rest; do
+        [[ -n $n ]] || continue
+        _NODE_N+=("$n") _NODE_S+=("$s") _NODE_R+=("$r") _NODE_IP+=("$ip")
+    done < <(_ocs_kctl get nodes ${1:+-l "$1"} -o wide --no-headers --request-timeout="${OCS_TIMEOUT}s" 2>/dev/null)
+    ((${#_NODE_N[@]}))
+}
+
+_ocs_ssh() { # [node] [ssh args / command...]
+    local q=${1:-} i d target='' hits=() items=() w=4
+    _ocs_load || return 1
+    [[ -n ${OCS_CLUSTER:-} ]] || { _ocs_err "select a cluster first (ocs <cluster>)"; return 1; }
+    _ocs_target_dir "" || return 1
+    d=$_T_DIR
+    (($#)) && shift
+    _ocs_keyfile "$d" || return 1
+    local key=$REPLY
+    if [[ $q =~ ^[0-9]+\.[0-9]+\.[0-9]+\.[0-9]+$ ]]; then
+        target=$q
+    else
+        _ocs_nodes || { _ocs_err "could not list nodes of $OCS_CLUSTER"; [[ -n $q ]] && target=$q; }
+        if [[ -z $target ]]; then
+            for i in "${!_NODE_N[@]}"; do [[ ${_NODE_N[i]} == "$q" ]] && hits=("$i"); done
+            ((${#hits[@]})) || for i in "${!_NODE_N[@]}"; do [[ -n $q && ${_NODE_N[i]} == *"$q"* ]] && hits+=("$i"); done
+            if ((${#hits[@]} == 1)); then
+                target=${_NODE_IP[hits[0]]}
+            else
+                ((${#hits[@]})) || hits=("${!_NODE_N[@]}")
+                for i in "${hits[@]}"; do ((${#_NODE_N[i]} > w)) && w=${#_NODE_N[i]}; done
+                for i in "${hits[@]}"; do
+                    local st=$_oc_g
+                    [[ ${_NODE_S[i]} == Ready ]] || st=$_oc_r
+                    items+=("$i"$'\t'"$st●$_oc_0"$'\t'"$(printf '%s%-*s%s' "$_oc_b" "$w" "${_NODE_N[i]}" "$_oc_0")"$'\t'"$(printf '%s%-15s%s %s' "$_oc_d" "${_NODE_IP[i]}" "$_oc_0" "${_NODE_R[i]}")")
+                done
+                _ocs_pick "ssh @ $OCS_CLUSTER" "" "" "" "${items[@]}" || return 1
+                target=${_NODE_IP[REPLY]}
+                q=${_NODE_N[REPLY]}
+            fi
+        fi
+    fi
+    _ocs_ssh_opts "$d" "$key"
+    _ocs_audit ssh "$OCS_CLUSTER" "node=${q:-$target}${*:+ cmd=\"$*\"}"
+    _ocs_info "ssh core@$target ${q:+($q)}"
+    ssh "${_SSH_OPTS[@]}" "core@$target" "$@"
+}
+
+# -------------------------------------------------------------------- apply ---
+
+_ocs_apply() { # [-y] [path...]   paths relative to <cluster>/manifests
+    local yes=0 d f out rc t files=() changed=() errs=() mc=0 ans
+    local -a targets=()
+    while (($#)); do
+        case $1 in
+            -y | --yes) yes=1 ;;
+            -*) _ocs_err "unknown option $1"; return 2 ;;
+            *) targets+=("$1") ;;
+        esac
+        shift
+    done
+    _ocs_load || return 1
+    [[ -n ${OCS_CLUSTER:-} ]] || { _ocs_err "select a cluster first (ocs <cluster>)"; return 1; }
+    _ocs_target_dir "" || return 1
+    d=$_T_DIR
+    _ocs_has_kctl || { _ocs_err "oc not found"; return 1; }
+    ((${#targets[@]})) || targets=("$d/manifests")
+    for t in "${targets[@]}"; do
+        # relative paths are taken from <cluster>/manifests first
+        [[ $t != /* && -e $d/manifests/$t ]] && t=$d/manifests/$t
+        if [[ -d $t ]]; then
+            while IFS= read -r f; do files+=("$f"); done < <(find "$t" -type f \( -name '*.yaml' -o -name '*.yml' -o -name '*.json' \) | sort)
+        elif [[ -f $t ]]; then
+            files+=("$t")
+        else
+            _ocs_err "not found: $t"; return 1
+        fi
+    done
+    ((${#files[@]})) || { _ocs_info "no manifests under ${targets[*]}"; return 0; }
+
+    for f in "${files[@]}"; do
+        out=$(_ocs_kctl diff -f "$f" 2>&1); rc=$?
+        case $rc in
+            0) printf '  %s=%s %s\n' "$_oc_d" "$_oc_0" "${f#"$d"/}" >&2 ;;
+            1)
+                changed+=("$f")
+                grep -qE '^kind:[[:space:]]*MachineConfig(Pool)?[[:space:]]*$' "$f" && mc=1
+                printf '  %s~%s %s%s%s\n' "$_oc_y" "$_oc_0" "$_oc_b" "${f#"$d"/}" "$_oc_0" >&2
+                while IFS= read -r line; do
+                    case $line in
+                        '+++'* | '---'*) printf '      %s%s%s\n' "$_oc_d" "$line" "$_oc_0" ;;
+                        +*) printf '      %s%s%s\n' "$_oc_g" "$line" "$_oc_0" ;;
+                        -*) printf '      %s%s%s\n' "$_oc_r" "$line" "$_oc_0" ;;
+                        @@*) printf '      %s%s%s\n' "$_oc_c" "$line" "$_oc_0" ;;
+                        *) printf '      %s\n' "$line" ;;
+                    esac
+                done <<<"$out" >&2
+                ;;
+            *) errs+=("$f"); printf '  %s✗%s %s\n%s\n' "$_oc_r" "$_oc_0" "${f#"$d"/}" "$(sed 's/^/      /' <<<"$out")" >&2 ;;
+        esac
+    done
+    if ((${#errs[@]})); then _ocs_err "${#errs[@]} manifest(s) failed validation, nothing applied"; return 1; fi
+    if ((${#changed[@]} == 0)); then _ocs_ok "$OCS_CLUSTER is up to date (${#files[@]} manifest(s))"; return 0; fi
+    ((mc)) && _ocs_warn "MachineConfig / MachineConfigPool changes: nodes of the affected pools will drain and reboot"
+    if ((!yes)); then
+        if _ocs_is_prod "${OCS_ENV:-}"; then
+            _ocs_ask "  PROD: type the cluster name to apply ${#changed[@]} change(s) to $OCS_CLUSTER: "
+            [[ $REPLY == "$OCS_CLUSTER" ]] || { _ocs_info "cancelled"; return 1; }
+        else
+            _ocs_ask "  Apply ${#changed[@]} change(s) to $OCS_CLUSTER? [y/N] "
+            ans=$REPLY
+            [[ ${ans,,} == y* ]] || { _ocs_info "cancelled"; return 1; }
+        fi
+    fi
+    rc=0
+    for f in "${changed[@]}"; do _ocs_kctl apply -f "$f" || rc=1; done
+    _ocs_audit apply "$OCS_CLUSTER" "files=\"$(printf '%s ' "${changed[@]#"$d"/}")\" rc=$rc"
+    if ((rc)); then _ocs_err "some manifests failed to apply"; else _ocs_ok "applied ${#changed[@]} change(s)"; fi
+    return $rc
+}
+
+# ------------------------------------------------------------------- backup ---
+
+_ocs_backup_etcd_one() { # index
+    local i=$1 name=${_OCS_N[$1]} d=${_OCS_R[$1]} src tmpkc key base ts dest m ip rdir rc=0 n
+    [[ -n $d ]] || { _ocs_warn "$name: no cluster folder, skipped"; return 2; }
+    _ocs_src_kc "$i"; src=$REPLY
+    [[ $_OCS_SRC != none && -r $src ]] || { _ocs_warn "$name: no credentials (static kubeconfig needed for automatic backups), skipped"; return 2; }
+    _ocs_keyfile "$d" || { _ocs_warn "$name: no ssh key, skipped"; return 2; }
+    key=$REPLY
+    base=${OCS_BACKUP_ROOT:+$OCS_BACKUP_ROOT/$name}
+    base=${base:-$d/backup}/etcd
+    mkdir -p "$base" 2>/dev/null && [[ -w $base ]] || { _ocs_err "$name: backup folder not writable: $base"; return 1; }
+
+    tmpkc=$(mktemp) || return 1
+    cp -f -- "$src" "$tmpkc"
+    for m in node-role.kubernetes.io/master node-role.kubernetes.io/control-plane; do
+        KUBECONFIG=$tmpkc _ocs_nodes "$m" && break
+    done
+    rm -f -- "$tmpkc"
+    ip=''
+    for n in "${!_NODE_N[@]}"; do [[ ${_NODE_S[n]} == Ready ]] && { ip=${_NODE_IP[n]}; m=${_NODE_N[n]}; break; }; done
+    [[ -n $ip ]] || { _ocs_err "$name: no Ready control-plane node found"; return 1; }
+
+    printf -v ts '%(%Y%m%d-%H%M%S)T' -1
+    # never reuse an existing backup folder (two runs within the same second)
+    n=1 dest=$base/$ts
+    while [[ -e $dest || -e $base/ocs-${dest##*/} ]]; do dest=$base/$ts-$((++n)); done
+    ts=${dest##*/}
+    rdir=/home/core/assets/backup/ocs-$ts
+    _ocs_ssh_opts "$d" "$key"
+    _SSH_OPTS+=(-o BatchMode=yes)
+    _ocs_info "$name: etcd backup on $m ($ip) → $dest"
+    if ! ssh "${_SSH_OPTS[@]}" "core@$ip" sudo /usr/local/bin/cluster-backup.sh "$rdir" >"$base/.last.log" 2>&1; then
+        _ocs_err "$name: cluster-backup.sh failed (see $base/.last.log)"; rc=1
+    elif ! (umask 007 && ssh "${_SSH_OPTS[@]}" "core@$ip" sudo tar -cz -C "${rdir%/*}" "${rdir##*/}" | tar -xz -C "$base"); then
+        _ocs_err "$name: copying the backup failed"; rc=1
+    elif ! mv -- "$base/${rdir##*/}" "$dest"; then
+        _ocs_err "$name: could not move the backup into $dest"; rc=1
+    fi
+    ssh "${_SSH_OPTS[@]}" "core@$ip" sudo rm -rf "$rdir" >/dev/null 2>&1
+    if ((rc == 0)) && ! compgen -G "$dest/snapshot_*.db" >/dev/null; then
+        _ocs_err "$name: no snapshot_*.db in $dest"; rc=1
+    fi
+    if ((rc)); then
+        rm -rf -- "$dest" "${base:?}/${rdir##*/}"
+        _ocs_audit backup "$name" "result=failed"
+        return 1
+    fi
+    chgrp -R "$OCS_GROUP" "$dest" 2>/dev/null
+    chmod -R g+rw,o-rwx "$dest" 2>/dev/null
+    # retention: newest OCS_BACKUP_KEEP timestamped folders
+    mapfile -t n < <(cd "$base" && ls -1d [0-9]*-[0-9]* 2>/dev/null | sort -rV | tail -n +$((OCS_BACKUP_KEEP + 1)))
+    ((${#n[@]})) && (cd "$base" && rm -rf -- "${n[@]}")
+    _ocs_audit backup "$name" "result=ok dest=$dest"
+    _ocs_ok "$name: $(du -sh "$dest" 2>/dev/null | cut -f1) in $dest (kept: $(cd "$base" && ls -1d [0-9]*-[0-9]* | wc -l)/$OCS_BACKUP_KEEP)"
+}
+
+_ocs_backup() { # etcd [cluster | --all] [--keep N]
+    local what=${1:-} q='' all=0 i rc fails=() ok=0
+    [[ $what == etcd ]] || { _ocs_err "usage: ocs backup etcd [cluster | --all] [--keep N]"; return 2; }
+    shift
+    while (($#)); do
+        case $1 in
+            --all | -a) all=1 ;;
+            --keep) OCS_BACKUP_KEEP=$2; shift ;;
+            -*) _ocs_err "unknown option $1"; return 2 ;;
+            *) q=$1 ;;
+        esac
+        shift
+    done
+    [[ $OCS_BACKUP_KEEP =~ ^[0-9]+$ ]] && ((OCS_BACKUP_KEEP > 0)) || { _ocs_err "--keep must be > 0"; return 2; }
+    command -v ssh >/dev/null 2>&1 || { _ocs_err "ssh not found"; return 1; }
+    _ocs_load || return 1
+    if ((all)); then
+        for i in "${!_OCS_N[@]}"; do
+            [[ -n ${_OCS_R[i]} ]] || continue
+            _ocs_backup_etcd_one "$i"; rc=$?
+            ((rc == 0)) && ((ok++))
+            ((rc == 1)) && fails+=("${_OCS_N[i]}")
+        done
+        if ((${#fails[@]})); then _ocs_err "etcd backup failed: ${fails[*]}"; return 1; fi
+        _ocs_ok "etcd backups done: $ok cluster(s)"
+        return 0
+    fi
+    _ocs_target "$q" || return 1
+    _ocs_backup_etcd_one "$REPLY"
+}
+
+# ------------------------------------------------------------------ migrate ---
+
+_ocs_migrate() { # cluster src-dir [--ssh-key file] [--version x.y.z] [--apply] [--link]
+    local name='' src='' key='' ver='' apply=0 link=0 d f rel m='' plan=() k ps
+    while (($#)); do
+        case $1 in
+            --ssh-key) key=$2; shift ;;
+            --version) ver=$2; shift ;;
+            --apply) apply=1 ;;
+            --link) link=1 apply=1 ;;
+            -*) _ocs_err "unknown option $1"; return 2 ;;
+            *) if [[ -z $name ]]; then name=$1; else src=${1%/}; fi ;;
+        esac
+        shift
+    done
+    [[ -n $name && -d $src ]] || {
+        _ocs_err "usage: ocs migrate <cluster> <old-dir> [--ssh-key file] [--version x.y.z] [--apply] [--link]"; return 2; }
+    [[ $name =~ ^[A-Za-z0-9._-]+$ ]] || { _ocs_err "bad cluster name"; return 2; }
+    src=$(cd "$src" && pwd -P) || return 1
+    d=$OCS_ROOT/$name
+    [[ $src == "$d" || $src == "$d"/* ]] && { _ocs_err "source is inside the target"; return 1; }
+
+    # plan entries: "source<TAB>destination (relative to the cluster folder)"
+    while IFS= read -r f; do
+        rel=${f#"$src"/}
+        case ${f##*/} in
+            kubeconfig | kubeadmin-password) [[ $rel == */auth/* || $rel == auth/* ]] && plan+=("$f"$'\t'"auth/${f##*/}") ;;
+            install-config.yaml* | install-config*.yaml*) plan+=("$f"$'\t'"secrets/${f##*/}") ;;
+            agent-config.yaml*) plan+=("$f"$'\t'"install/agent-config.yaml") ;;
+            metadata.json | .openshift_install_state.json | .openshift_install.log | *.ign | terraform.*)
+                [[ $rel == openshift/* || $rel == */openshift/* || $rel == */auth/* ]] || plan+=("$f"$'\t'"workdir/${f##*/}") ;;
+            id_rsa | id_ed25519 | id_ecdsa | id_rsa.pub | id_ed25519.pub | id_ecdsa.pub | known_hosts)
+                plan+=("$f"$'\t'"ssh/${f##*/}") ;;
+            pull-secret*.json | pull-secret*.txt) plan+=("$f"$'\t'"secrets/pull-secret.json") ;;
+        esac
+        [[ $rel == openshift/*.y*ml || $rel == */openshift/*.y*ml ]] && [[ ${f##*/} != 99_openshift-cluster-api* ]] &&
+            plan+=("$f"$'\t'"install/openshift/${f##*/}")
+    done < <(find "$src" -maxdepth 4 \( -name .cache -o -name .local -o -name .config \) -prune -o -type f -print 2>/dev/null | sort)
+    if [[ -n $key ]]; then
+        [[ -r $key ]] || { _ocs_err "cannot read $key"; return 1; }
+        plan+=("$key"$'\t'"ssh/${key##*/}")
+        [[ -r $key.pub ]] && plan+=("$key.pub"$'\t'"ssh/${key##*/}.pub")
+    fi
+    ((${#plan[@]})) || { _ocs_err "nothing recognisable in $src (auth/, install-config*.yaml, metadata.json, ssh keys ...)"; return 1; }
+
+    [[ -f $src/metadata.json ]] && m=$(grep -oE '"(baremetal|none|vsphere|aws|gcp|azure)"' "$src/metadata.json" | head -1 | tr -d '"')
+    case $m in baremetal) m=ipi ;; none) m=upi ;; '') m=ipi ;; esac
+
+    printf '%s⎈ migrate%s %s → %s  %s(method %s)%s\n' "$_oc_c" "$_oc_0" "$src" "$d" "$_oc_d" "$m" "$_oc_0" >&2
+    for f in "${plan[@]}"; do printf '   %s%s%s → %s\n' "$_oc_d" "${f%%$'\t'*}" "$_oc_0" "${f#*$'\t'}" >&2; done
+    printf '   %s+ install/install-config.yaml with {{PULL_SECRET}}, secrets/pull-secret.json extracted%s\n' "$_oc_d" "$_oc_0" >&2
+    ((apply)) || { _ocs_info "dry run. Re-run with --apply (copy) or --link (copy, then replace $src by a symlink)"; return 0; }
+
+    [[ -d $OCS_ROOT && -w $OCS_ROOT ]] || { _ocs_err "$OCS_ROOT missing or not writable"; return 1; }
+    (
+        umask 007
+        for k in "${_OCS_SUBDIRS[@]}"; do mkdir -p "$d/$k" || exit 1; done
+        for f in "${plan[@]}"; do
+            mkdir -p "$d/$(dirname "${f#*$'\t'}")" && cp -p -- "${f%%$'\t'*}" "$d/${f#*$'\t'}" || exit 1
+        done
+    ) || { _ocs_err "copy failed"; return 1; }
+    [[ -f $d/install/method ]] || printf '%s\n' "$m" >"$d/install/method"
+    if [[ -n $ver ]]; then
+        printf '%s\n' "$ver" >"$d/install/version"; ln -sfn "../tools/$ver" "$d/bin"
+    fi
+
+    # git-safe install-config: pull secret → secrets/pull-secret.json, placeholder in install/
+    for f in "$d"/secrets/install-config*.yaml*; do
+        [[ -f $f && ! -e $d/install/install-config.yaml ]] || continue
+        ps=$(sed -n "s/^pullSecret:[[:space:]]*'\(.*\)'[[:space:]]*$/\1/p" "$f" | head -1)
+        [[ -z $ps ]] && ps=$(sed -n 's/^pullSecret:[[:space:]]*"\(.*\)"[[:space:]]*$/\1/p' "$f" | head -1)
+        [[ -n $ps && ! -e $d/secrets/pull-secret.json ]] && (umask 007 && printf '%s\n' "$ps" >"$d/secrets/pull-secret.json")
+        sed -E "s/^(pullSecret:).*/\1 '{{PULL_SECRET}}'/; s/^([[:space:]]*password:).*/\1 '{{BMC_PASSWORD}}'/" "$f" >"$d/install/install-config.yaml"
+        _ocs_warn "install/install-config.yaml: pull secret and BMC passwords replaced by placeholders; check before committing"
+    done
+    [[ -e $d/secrets/values.env ]] || printf '# {{KEY}} values for install/*.yaml\nBMC_PASSWORD=\n' >"$d/secrets/values.env"
+    [[ -e $d/ssh/known_hosts ]] || : >"$d/ssh/known_hosts"
+
+    _ocs_root_init >/dev/null 2>&1
+    _ocs_perms_dir "$d"
+    _ocs_git_add "$d"
+    if ((link)); then
+        f="$src.pre-ocs-$(printf '%(%Y%m%d)T' -1)"
+        if mv -- "$src" "$f" 2>/dev/null && ln -s -- "$d" "$src"; then
+            _ocs_ok "$src → $d (original kept in $f)"
+        else
+            _ocs_warn "could not replace $src by a symlink (permissions?)"
+        fi
+    fi
+    _ocs_audit migrate "$name" "src=$src"
+    _ocs_ok "migrated into $d"
+    printf '   clusters.conf: leave the kubeconfig column of %s empty to use %s/auth/kubeconfig (ocs edit -s)\n' "$name" "$d" >&2
+}
+
 # ---------------------------------------------------------------- misc ---
 
 _ocs_audit() { # action cluster [extra key=value]
@@ -875,7 +1688,8 @@ _ocs_template() {
 #   name        unique id, used as `ocs <name>` (letters, digits, . _ -)
 #   env         prod / stage / test / dev / lab ...  (prod => red badge + confirmation)
 #   api         https://api.<cluster>.<domain>:6443
-#   kubeconfig  path to a static kubeconfig (e.g. installer auth/kubeconfig; ~ allowed)
+#   kubeconfig  path to a static kubeconfig (e.g. installer auth/kubeconfig; ~ allowed),
+#               empty => <OCS_ROOT>/<name>/auth/kubeconfig when the cluster folder exists
 #               or "login" => no static credentials: switching or `ocs login` asks
 #               username + password; the login lives only in the current terminal session
 #   description free text
@@ -919,6 +1733,22 @@ ${b}${c}⎈ ocs${z} ${d}v$OCS_VERSION — OpenShift Cluster Switcher${z}
   ${b}ocs shell${z} [name]          subshell bound to a cluster (exit to return)
   ${b}ocs off${z}                   deselect cluster in this shell
   ${b}ocs edit${z} [-s]             edit user (or -s system) config
+
+  ${b}${c}cluster folders${z} ${d}($OCS_ROOT/<cluster>)${z}
+  ${b}ocs init${z} <name> [--method ipi|upi|assisted|sno] [--version x.y.z] [--env e] [--domain d]
+                            folder skeleton, node ssh key, install-config template
+  ${b}ocs prepare${z} [name] [--manifests] [--force]
+                            render install/ + secrets/ into workdir/ for openshift-install
+  ${b}ocs migrate${z} <name> <old-dir> [--ssh-key f] [--version v] [--apply|--link]
+                            copy an existing install dir into the folder layout (dry run by default)
+  ${b}ocs cd${z} [name] [subdir]      cd into the cluster folder        ${b}ocs dir${z} [name]   print it
+  ${b}ocs tools${z} [ver] [--baremetal [name]] [--use name]
+                            oc/openshift-install per version; the cluster's bin/ is put first in PATH
+  ${b}ocs ssh${z} [node] [cmd]        ssh core@node with the cluster key (picker if omitted)
+  ${b}ocs apply${z} [-y] [path...]    diff + apply manifests/ (or given paths) to the current cluster
+  ${b}ocs backup etcd${z} [name|--all] [--keep N]
+                            etcd snapshot via a control-plane node (daily timer: ocs-etcd-backup.timer)
+  ${b}ocs fix-perms${z} [name|--all]  group-share a folder ($OCS_GROUP)
   ${b}ocs version${z}               installed version and the file this shell has loaded
   ${b}ocs reload${z}                reload ocs in this shell (automatic after an update)
   ${b}ocs help${z}                  this help
@@ -981,6 +1811,17 @@ ocs() {
         help | -h | --help) _ocs_help ;;
         version | -v | --version) echo "ocs $OCS_VERSION ($_OCS_SELF)" ;;
         reload) _ocs_reload ;;
+        cd) _ocs_cd "$@" ;;
+        dir) _ocs_dir "$@" ;;
+        init) _ocs_init "$@" ;;
+        prepare) _ocs_prepare "$@" ;;
+        tools) _ocs_tools "$@" ;;
+        ssh) _ocs_ssh "$@" ;;
+        apply) _ocs_apply "$@" ;;
+        backup) _ocs_backup "$@" ;;
+        migrate) _ocs_migrate "$@" ;;
+        fix-perms) _ocs_fix_perms "$@" ;;
+        root-init) _ocs_root_init ;;
         -*) _ocs_err "unknown option $cmd"; _ocs_help; return 2 ;;
         *) _ocs_select "$cmd" ;;
     esac
@@ -1008,7 +1849,7 @@ _ocs_prompt_hook() {
 
 _ocs_complete() {
     local cur=${COMP_WORDS[COMP_CWORD]} prev=${COMP_WORDS[COMP_CWORD - 1]}
-    local cmds='-m select ls status current ns login logout run each shell off edit reload version help'
+    local cmds='-m select ls status current ns login logout run each shell off edit cd dir init prepare migrate tools ssh apply backup fix-perms reload version help'
     _ocs_load quiet 2>/dev/null
     if ((COMP_CWORD == 1)); then
         mapfile -t COMPREPLY < <(compgen -W "$cmds ${_OCS_N[*]}" -- "$cur")
@@ -1017,6 +1858,11 @@ _ocs_complete() {
             select | sel | use | sw | switch | login | run | exec | sh | shell)
                 mapfile -t COMPREPLY < <(compgen -W "${_OCS_N[*]}" -- "$cur") ;;
             logout) mapfile -t COMPREPLY < <(compgen -W "-a ${_OCS_N[*]}" -- "$cur") ;;
+            cd | dir | prepare | migrate | fix-perms) mapfile -t COMPREPLY < <(compgen -W "${_OCS_N[*]}" -- "$cur") ;;
+            backup) mapfile -t COMPREPLY < <(compgen -W 'etcd' -- "$cur") ;;
+            ssh) _ocs_has_kctl && mapfile -t COMPREPLY < <(compgen -W "$(_ocs_kctl get nodes -o name --request-timeout=2s 2>/dev/null | sed 's#^node/##')" -- "$cur") ;;
+            apply) [[ -n ${OCS_CLUSTER:-} && -d $OCS_ROOT/$OCS_CLUSTER/manifests ]] &&
+                mapfile -t COMPREPLY < <(cd "$OCS_ROOT/$OCS_CLUSTER/manifests" && compgen -f -- "$cur") ;;
             each | all) mapfile -t COMPREPLY < <(compgen -W '-e -m -y --' -- "$cur") ;;
             edit) mapfile -t COMPREPLY < <(compgen -W '-s' -- "$cur") ;;
         esac

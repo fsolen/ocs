@@ -33,7 +33,8 @@ Prompt'a renkli bir rozet eklenir (prod = kırmızı, stage = sarı, test = yeş
 
 ```bash
 # Sistem geneli (önerilir: tek merkezi cluster listesi, tüm kullanıcılar için)
-sudo ./install.sh -s        # /usr/local/share/ocs, /etc/profile.d/ocs.sh, /etc/ocs/clusters.conf
+sudo ./install.sh -s        # /usr/local/share/ocs, /etc/profile.d/ocs.sh, /etc/ocs/clusters.conf,
+                            # /opt/openshift (ocp-admins grubu, git), etcd yedek timer'ı
 
 # Sadece kendi kullanıcın için
 ./install.sh                # ~/.local/share/ocs, ~/.bashrc, ~/.config/ocs/clusters.conf
@@ -42,6 +43,7 @@ sudo ./install.sh -s        # /usr/local/share/ocs, /etc/profile.d/ocs.sh, /etc/
 ```
 
 Ardından yeni bir terminal açın (veya `source /usr/local/share/ocs/ocs.sh`) ve `ocs edit` çalıştırın.
+Cluster klasörlerini kullanacak kişileri gruba ekleyin: `sudo usermod -aG ocp-admins <kullanıcı>` (yeniden login gerekir).
 
 ### Güncelleme
 
@@ -70,8 +72,9 @@ lab-sno    | lab   | https://api.lab-sno.example.com:6443   | ~/auth/kubeconfig 
 dev-01     | dev   | https://api.dev-01.example.com:6443    | login                                        | OAuth/LDAP ile login
 ```
 
+- **kubeconfig = boş**: cluster klasörü varsa `/opt/openshift/<ad>/auth/kubeconfig` kullanılır, yoksa `login` gibi davranır.
 - **kubeconfig = dosya yolu**: statik kubeconfig (ör. installer'ın `auth/kubeconfig` dosyası). `~` desteklenir.
-- **kubeconfig = `login`** (veya boş): statik kimlik yoktur. Bu cluster'a geçince doğrudan kullanıcı adı, ardından şifre sorulur.
+- **kubeconfig = `login`**: statik kimlik yoktur. Bu cluster'a geçince doğrudan kullanıcı adı, ardından şifre sorulur.
 - `ocs login` yalnızca `login` tanımlı cluster'larda çalışır; statik kubeconfig'li cluster'lar o dosyayı kullanır.
 - Arama ve eşleşme yalnızca **cluster adına** göre yapılır; açıklama alanı aranmaz.
 - **env** rengi ve prod korumasını belirler: `prod*`, `prd*` ve `live` prod sayılır.
@@ -104,6 +107,54 @@ ocs version / reload     # yüklü sürüm ve dosya yolu / ocs'yi bu shell'e yen
 Tab tamamlama komutlar ve cluster isimleri için çalışır. `ocs.sh` doğrudan çalıştırılırsa
 (ör. `/usr/local/bin/ocs stage-01`, sourcing olmadan) geçiş işlemi o cluster'a bağlı bir alt kabuk açar.
 
+## Cluster klasörleri (`/opt/openshift`)
+
+Kurulumda kullanılan her şey cluster başına tek bir klasörde, `ocp-admins` grubuyla paylaşılır (dizinler `2770`,
+dosyalar `g+rw`). Kök dizin bir git reposudur; yalnızca `install/` ve `manifests/` versiyonlanır.
+
+```
+/opt/openshift/
+├── .git/  .gitignore            pre-commit: pull secret / şifre / private key içeren commit'leri engeller
+├── tools/4.18.3/                oc, kubectl, openshift-install, openshift-baremetal-install
+└── prod-ist/
+    ├── install/                 [git] install-config.yaml ({{PULL_SECRET}}, {{BMC_PASSWORD}} placeholder'lı),
+    │                                  agent-config.yaml, openshift/ (kuruluma eklenen manifestler), method, version
+    ├── secrets/                 pull-secret.json, values.env ({{KEY}} değerleri), install-config.rendered.yaml
+    ├── workdir/                 openshift-install --dir (state, ignition, log)
+    ├── auth/                    kubeconfig, kubeadmin-password
+    ├── ssh/                     id_ed25519 / id_rsa (core@node), known_hosts
+    ├── manifests/               [git] day-2: mcp/ mc/ operators/ network/ → ocs apply
+    ├── bin -> ../tools/4.18.3   bu cluster'a geçince PATH'in başına eklenir
+    └── backup/etcd/<tarih>/     (OCS_BACKUP_ROOT verilmemişse)
+```
+
+| Komut | Ne yapar |
+|---|---|
+| `ocs init <ad> --method ipi\|upi\|assisted\|sno --version 4.18.3 [--env prod --domain example.com]` | Klasör iskeleti, node ssh anahtarı (ed25519), yönteme uygun `install-config.yaml` / `agent-config.yaml` şablonu; `clusters.conf` satırını önerir |
+| `ocs prepare [ad] [--force]` | `install/` şablonlarını `secrets/` değerleriyle `workdir/`'e yazar, sonraki openshift-install adımını gösterir. Kurulum yapılmış bir `workdir/` varsa durur (`--force` eskisini `workdir.<tarih>`'e taşır) |
+| `ocs prepare [ad] --manifests` | `create manifests` sonrası `install/openshift/*` dosyalarını `workdir/openshift/`'e kopyalar |
+| `ocs tools [sürüm] [--baremetal [ad]] [--use ad]` | mirror.openshift.com'dan `oc` + `openshift-install` indirir; `--baremetal` release image'dan `openshift-baremetal-install` çıkarır (cluster'ın pull secret'ı ile); `--use` cluster'ın `bin/` linkini bu sürüme çevirir. Parametresiz: yüklü sürümler ve kullanan cluster'lar |
+| `ocs cd [ad] [alt-dizin]` / `ocs dir [ad]` | Cluster klasörüne geçer / yolunu yazar |
+| `ocs ssh [node] [komut]` | Aktif cluster'ın anahtarıyla `core@<InternalIP>`. Node adı tam/kısmi verilebilir (`master-0`), verilmezse rol ve durumla seçici açılır. Anahtar oturuma özel `0600` kopyadan kullanılır (OpenSSH grup-okunur anahtarı reddeder) |
+| `ocs apply [-y] [yol...]` | `manifests/` (veya verilen alt yol) için `oc diff` gösterir, onay alır, `oc apply` yapar. Prod'da cluster adını yazmak gerekir; MachineConfig/MCP değişikliklerinde reboot uyarısı verir |
+| `ocs backup etcd [ad\|--all] [--keep N]` | Ready bir control-plane node'da `cluster-backup.sh`, sonucu ssh ile `<yedek kökü>/<ad>/etcd/<tarih>/` altına çeker, son N tanesini tutar (varsayılan 30) |
+| `ocs migrate <ad> <eski-dizin> [--ssh-key f] [--version v] [--apply\|--link]` | Eski kurulum dizinini tanır (auth/, install-config*, metadata.json, state, *.ign, openshift/, ssh anahtarları), önce planı gösterir. `--apply` kopyalar, `--link` ayrıca eski dizini `<dizin>.pre-ocs-<tarih>` yapıp yerine symlink koyar. Pull secret ve BMC şifreleri `secrets/`'a ayrılır |
+| `ocs fix-perms [ad\|--all]` | Grup/izin onarımı (başkasına ait dosyalar için `sudo`) |
+
+**Yedekleme:** `sudo ./install.sh -s`, `ocs-etcd-backup.timer`'ı (günlük, root olarak) kurar ve etkinleştirir.
+Ayarlar `/etc/ocs/backup.env` içinde: `OCS_BACKUP_ROOT` (ör. NFS bağlama noktası, `<kök>/<cluster>/etcd/<tarih>`),
+`OCS_BACKUP_KEEP=30`. Timer yalnızca klasörü, statik kubeconfig'i ve ssh anahtarı olan cluster'ları yedekler;
+`login` tipindekiler atlanır. NFS `root_squash` ile bağlıysa root yazamaz: installer bunu kontrol edip uyarır.
+
+**Mevcut kurulumları taşıma (kni IPI):**
+
+```bash
+ocs migrate prod-ist /home/kni/clusterconfigs-prod-ist --ssh-key /home/kni/.ssh/id_rsa --version 4.18.3   # plan
+ocs migrate prod-ist /home/kni/clusterconfigs-prod-ist --ssh-key /home/kni/.ssh/id_rsa --version 4.18.3 --apply
+sudo ocs edit -s                       # prod-ist satırında kubeconfig sütununu boşalt
+git -C /opt/openshift commit -m "import prod-ist"
+```
+
 ## Ayarlar (ortam değişkenleri)
 
 `ocs.sh` source edilmeden önce (ör. `~/.bashrc` içinde) ayarlanır:
@@ -127,6 +178,13 @@ Tab tamamlama komutlar ve cluster isimleri için çalışır. `ocs.sh` doğrudan
 | `OCS_PROMPT_USER` | `1` | Prompt rozetinde oturum açmış kullanıcıyı göster |
 | `OCS_LOGIN_ARGS` | | `oc login` için ek argümanlar |
 | `OCS_OWNER` | | Paylaşılan kullanıcılarda gerçek kişiyi belirtir (aşağıya bakın) |
+| `OCS_ROOT` | `/opt/openshift` | Cluster klasörlerinin kökü |
+| `OCS_GROUP` | `ocp-admins` | Klasörleri paylaşan grup |
+| `OCS_PATH_TOOLS` | `1` | Cluster'a geçince `<klasör>/bin`'i PATH'in başına koy |
+| `OCS_MIRROR` | `https://mirror.openshift.com/pub/openshift-v4/clients/ocp` | `ocs tools` indirme adresi |
+| `OCS_RELEASE_IMAGE` | `quay.io/openshift-release-dev/ocp-release` | `--baremetal` için release image |
+| `OCS_BACKUP_ROOT` | | etcd yedek kökü (boş: `<klasör>/backup`) |
+| `OCS_BACKUP_KEEP` | `30` | Cluster başına tutulan etcd yedeği |
 | `OCS_SYSTEM_CONFIG` / `OCS_USER_CONFIG` | `/etc/ocs/clusters.conf` / `~/.config/ocs/clusters.conf` | Config dosyalarının yolları |
 
 ## Mock demo (Docker)
@@ -139,9 +197,12 @@ docker exec -it ocs-demo su - kni    # tekrar bağlanmak için (lab-sno / fatih 
 demo/run.sh rm                       # demo'yu kaldırır
 ```
 
-- `kni`: paylaşılan installer kullanıcısı, fzf seçici
-- `lab-sno`: cluster adlı kullanıcı; kendi kubeconfig'ini görür, `kni` bu cluster'ı göremez (`✗ no kc`)
-- `fatih`: yerleşik (fzf'siz) menü
+- `kni`: paylaşılan installer kullanıcısı, fzf seçici, `ocp-admins` üyesi
+- `fatih`: yerleşik (fzf'siz) menü, `ocp-admins` üyesi
+- `lab-sno`: cluster adlı kullanıcı, `ocp-admins` üyesi değil (`/opt/openshift`'e erişemez)
+- `/opt/openshift`'te `prod-ist` ve `stage-01` hazır (migrate edilmiş, git'te). `prod-ank` ve `test-01` eski
+  yapıda (`~kni/clusters/`), `ocs migrate` denemek için. `ocs tools` sahte bir mirror'dan indirir; `ocs ssh`
+  ve `ocs backup etcd` sahte node'lara gider.
 - `hub` cluster'ı bilerek kapalı gösterilir. `dev-01` login modundadır ve herhangi bir kullanıcı adı/parola kabul eder.
 
 ## Ek öneriler

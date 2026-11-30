@@ -5,7 +5,8 @@
 #   name        unique id, used as `ocs <name>` (letters, digits, . _ -)
 #   env         prod / stage / test / dev / lab ...  (prod => red badge + confirmation)
 #   api         https://api.<cluster>.<domain>:6443
-#   kubeconfig  path to a static kubeconfig (e.g. installer auth/kubeconfig; ~ allowed)
+#   kubeconfig  path to a static kubeconfig (e.g. installer auth/kubeconfig; ~ allowed),
+#               empty => /opt/openshift/<name>/auth/kubeconfig when the cluster folder exists
 #               or "login" => no static credentials: switching asks username + password
 #               (any cluster accepts `ocs login`; logins live only in the current terminal session)
 #   description free text

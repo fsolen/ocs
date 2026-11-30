@@ -50,18 +50,41 @@ projects() {
     esac
 }
 
-nodes() {
-    local m=3 w=3 i
+# node list: name status roles ip   (ip = 10.<cluster hash>.0.<n>)
+node_rows() {
+    local m=3 w=3 i oct
     case $cluster in prod-*) w=6 ;; test-*) w=2 ;; dev-*) w=0 ;; lab-*) m=1 w=0 ;; esac
-    printf '%-38s %-7s %-22s %-5s %s\n' NAME STATUS ROLES AGE VERSION
+    oct=$(( $(printf '%s' "$cluster" | cksum | cut -d' ' -f1) % 200 + 20 ))
     for ((i = 0; i < m; i++)); do
-        printf '%-38s %-7s %-22s %-5s %s\n' "master-$i.$cluster.demo" Ready \
-            "$( ((w)) && echo control-plane,master || echo control-plane,master,worker)" 214d v1.31.6
+        printf '%s %s %s %s\n' "master-$i.$cluster.demo" Ready \
+            "$( ((w)) && echo control-plane,master || echo control-plane,master,worker)" "10.$oct.0.$((10 + i))"
     done
     for ((i = 0; i < w; i++)); do
-        printf '%-38s %-7s %-22s %-5s %s\n' "worker-$i.$cluster.demo" Ready worker 214d v1.31.6
+        printf '%s %s %s %s\n' "worker-$i.$cluster.demo" Ready worker "10.$oct.0.$((20 + i))"
     done
 }
+
+nodes() { # [args...]  supports -l <role label>, -o wide, -o name, --no-headers
+    local label='' wide=0 name=0 hdr=1 a prev='' n s r ip
+    for a; do
+        case $prev in -l) label=$a ;; -o) [[ $a == wide ]] && wide=1; [[ $a == name ]] && name=1 ;; esac
+        [[ $a == --no-headers ]] && hdr=0
+        prev=$a
+    done
+    ((hdr && !name)) && if ((wide)); then
+        printf '%-38s %-7s %-28s %-5s %-8s %s\n' NAME STATUS ROLES AGE VERSION INTERNAL-IP
+    else
+        printf '%-38s %-7s %-28s %-5s %s\n' NAME STATUS ROLES AGE VERSION
+    fi
+    while read -r n s r ip; do
+        [[ -z $label || ,$r, == *",${label##*/},"* ]] || continue
+        if ((name)); then echo "node/$n"
+        elif ((wide)); then printf '%-38s %-7s %-28s %-5s %-8s %s\n' "$n" "$s" "$r" 214d v1.31.6 "$ip"
+        else printf '%-38s %-7s %-28s %-5s %s\n' "$n" "$s" "$r" 214d v1.31.6; fi
+    done < <(node_rows)
+}
+
+state_dir() { local d=/var/tmp/mockcluster/$cluster; mkdir -p "$d" 2>/dev/null; echo "$d"; }
 
 pods() {
     local n=$1 p
@@ -107,7 +130,31 @@ case "${1:-} ${2:-}" in
         fi
         ;;
     "get nodes" | "get node")
-        need; nodes ;;
+        need; shift 2; nodes "$@" ;;
+    "diff -f")
+        need
+        f=$3; [[ -r $f ]] || { echo "error: the path \"$f\" does not exist" >&2; exit 2; }
+        grep -q '^kind:' "$f" || { echo "error: error validating \"$f\": kind not set" >&2; exit 2; }
+        st=$(state_dir)/${f##*/}
+        if [[ -f $st ]]; then diff -u --label "live/${f##*/}" --label "merged/${f##*/}" "$st" "$f"; exit $?; fi
+        diff -u --label "live/${f##*/}" --label "merged/${f##*/}" /dev/null "$f"; exit 1
+        ;;
+    "apply -f")
+        need
+        f=$3; [[ -r $f ]] || die "the path \"$f\" does not exist"
+        k=$(sed -n 's/^kind:[[:space:]]*//p' "$f" | head -1); n=$(sed -n 's/^  name:[[:space:]]*//p' "$f" | head -1)
+        new=created; [[ -f $(state_dir)/${f##*/} ]] && new=configured
+        cp -f "$f" "$(state_dir)/${f##*/}" && echo "${k,,}.mock/${n:-${f##*/}} $new"
+        ;;
+    "adm release")
+        cmd='' to=.
+        for a; do case $a in --command=*) cmd=${a#*=} ;; --to=*) to=${a#*=} ;; esac; done
+        prev=''; for a; do [[ $prev == --to ]] && to=$a; prev=$a; done
+        [[ -n $cmd ]] || die "--command required"
+        v=${*: -1}; v=${v##*:}; v=${v%-*}
+        printf '#!/bin/sh\necho "%s %s (mock, extracted from release image)"\n' "$cmd" "$v" >"$to/$cmd" && chmod +x "$to/$cmd"
+        echo "Extracted release payload: $cmd → $to"
+        ;;
     "get pods" | "get pod" | "get po")
         need
         n=$ns
@@ -173,7 +220,7 @@ case "${1:-} ${2:-}" in
         [[ -n $user ]] || die "You must have a token in order to logout."
         sed -i "s/^user: .*/user: /" "$kc"; echo "Logged \"$user\" out on \"$server\"" ;;
     "version"*)
-        echo "Client Version: 4.19.0 (mock)"
+        echo "Client Version: ${OCS_MOCK_CLIENT:-4.19.0} (mock)"
         [[ -n $server ]] && reach "$server" && echo "Server Version: $(version)" ;;
     *)
         echo "mock oc: '$*' is not simulated in this demo (cluster=$cluster ns=$ns)" ;;
