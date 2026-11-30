@@ -131,6 +131,7 @@ dosyalar `g+rw`). Kök dizin bir git reposudur; yalnızca `install/` ve `manifes
 | Komut | Ne yapar |
 |---|---|
 | `ocs init <ad> --method ipi\|upi\|assisted\|sno --version 4.18.3 [--env prod --domain example.com]` | Klasör iskeleti, node ssh anahtarı (ed25519), yönteme uygun `install-config.yaml` / `agent-config.yaml` şablonu; `clusters.conf` satırını önerir |
+| `ocs init <ad> --dirs-only` (`-d`) | Sadece klasör yapısını oluşturur: anahtar, şablon, git işlemi yok. Var olan bir klasörde eksik alt klasörleri tamamlar, dosyalara dokunmaz |
 | `ocs prepare [ad] [--force]` | `install/` şablonlarını `secrets/` değerleriyle `workdir/`'e yazar, sonraki openshift-install adımını gösterir. Kurulum yapılmış bir `workdir/` varsa durur (`--force` eskisini `workdir.<tarih>`'e taşır) |
 | `ocs prepare [ad] --manifests` | `create manifests` sonrası `install/openshift/*` dosyalarını `workdir/openshift/`'e kopyalar |
 | `ocs tools [sürüm] [--baremetal [ad]] [--use ad]` | mirror.openshift.com'dan `oc` + `openshift-install` indirir; `--baremetal` release image'dan `openshift-baremetal-install` çıkarır (cluster'ın pull secret'ı ile); `--use` cluster'ın `bin/` linkini bu sürüme çevirir. Parametresiz: yüklü sürümler ve kullanan cluster'lar |

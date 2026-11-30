@@ -1113,10 +1113,11 @@ hosts:
 EOF
 }
 
-_ocs_init() { # name [--method ipi|upi|assisted|sno] [--version x.y.z] [--env e] [--domain d] [--desc text]
-    local name='' m=ipi ver='' env=dev dom=example.com desc='' d sub pub
+_ocs_init() { # name [--dirs-only] [--method ipi|upi|assisted|sno] [--version x.y.z] [--env e] [--domain d] [--desc text]
+    local name='' m=ipi ver='' env=dev dom=example.com desc='' d sub pub dirs=0 made=()
     while (($#)); do
         case $1 in
+            --dirs-only | -d) dirs=1 ;;
             --method | -t) m=$2; shift ;;
             --version) ver=$2; shift ;;
             --env | -e) env=$2; shift ;;
@@ -1128,16 +1129,34 @@ _ocs_init() { # name [--method ipi|upi|assisted|sno] [--version x.y.z] [--env e]
         shift
     done
     [[ $name =~ ^[a-z0-9]([a-z0-9-]*[a-z0-9])?$ ]] || {
-        _ocs_err "usage: ocs init <name> [--method ipi|upi|assisted|sno] [--version x.y.z] [--env prod] [--domain example.com] [--desc text]"
+        _ocs_err "usage: ocs init <name> [--dirs-only] [--method ipi|upi|assisted|sno] [--version x.y.z] [--env prod] [--domain example.com] [--desc text]"
         _ocs_err "name must be a DNS label (lowercase letters, digits, -)"; return 2; }
     case $m in ipi | upi | assisted | sno) ;; *) _ocs_err "method must be ipi, upi, assisted or sno"; return 2 ;; esac
     [[ -z $ver || $ver =~ ^[0-9]+\.[0-9]+\.[0-9]+ ]] || { _ocs_err "bad version '$ver'"; return 2; }
-    command -v ssh-keygen >/dev/null 2>&1 || { _ocs_err "ssh-keygen not found"; return 1; }
     d=$OCS_ROOT/$name
-    [[ -e $d ]] && { _ocs_err "$d already exists"; return 1; }
     [[ -d $OCS_ROOT && -w $OCS_ROOT ]] || {
         _ocs_err "$OCS_ROOT missing or not writable: run sudo ./install.sh -s and join group $OCS_GROUP (newgrp $OCS_GROUP)"
         return 1; }
+
+    # --dirs-only: just the folder layout; also completes an existing folder, never writes files
+    if ((dirs)); then
+        for sub in "${_OCS_SUBDIRS[@]}"; do
+            [[ -d $d/$sub ]] && continue
+            (umask 007 && mkdir -p -- "$d/$sub") || { _ocs_err "could not create $d/$sub"; return 1; }
+            made+=("$sub")
+        done
+        _ocs_perms_dir "$d"
+        _ocs_audit init "$name" "dirs-only created=${#made[@]}"
+        if ((${#made[@]})); then
+            _ocs_ok "$d: created ${made[*]}"
+        else
+            _ocs_ok "$d: all folders already exist"
+        fi
+        return 0
+    fi
+
+    command -v ssh-keygen >/dev/null 2>&1 || { _ocs_err "ssh-keygen not found"; return 1; }
+    [[ -e $d ]] && { _ocs_err "$d already exists (ocs init $name --dirs-only completes missing folders)"; return 1; }
 
     (
         umask 007
@@ -1737,6 +1756,7 @@ ${b}${c}⎈ ocs${z} ${d}v$OCS_VERSION — OpenShift Cluster Switcher${z}
   ${b}${c}cluster folders${z} ${d}($OCS_ROOT/<cluster>)${z}
   ${b}ocs init${z} <name> [--method ipi|upi|assisted|sno] [--version x.y.z] [--env e] [--domain d]
                             folder skeleton, node ssh key, install-config template
+  ${b}ocs init${z} <name> --dirs-only folders only (no key / templates); also completes an existing folder
   ${b}ocs prepare${z} [name] [--manifests] [--force]
                             render install/ + secrets/ into workdir/ for openshift-install
   ${b}ocs migrate${z} <name> <old-dir> [--ssh-key f] [--version v] [--apply|--link]
@@ -1858,7 +1878,7 @@ _ocs_complete() {
             select | sel | use | sw | switch | login | run | exec | sh | shell)
                 mapfile -t COMPREPLY < <(compgen -W "${_OCS_N[*]}" -- "$cur") ;;
             logout) mapfile -t COMPREPLY < <(compgen -W "-a ${_OCS_N[*]}" -- "$cur") ;;
-            cd | dir | prepare | migrate | fix-perms) mapfile -t COMPREPLY < <(compgen -W "${_OCS_N[*]}" -- "$cur") ;;
+            cd | dir | prepare | migrate | fix-perms | init) mapfile -t COMPREPLY < <(compgen -W "${_OCS_N[*]}" -- "$cur") ;;
             backup) mapfile -t COMPREPLY < <(compgen -W 'etcd' -- "$cur") ;;
             ssh) _ocs_has_kctl && mapfile -t COMPREPLY < <(compgen -W "$(_ocs_kctl get nodes -o name --request-timeout=2s 2>/dev/null | sed 's#^node/##')" -- "$cur") ;;
             apply) [[ -n ${OCS_CLUSTER:-} && -d $OCS_ROOT/$OCS_CLUSTER/manifests ]] &&
