@@ -43,7 +43,13 @@ sudo ./install.sh -s        # /usr/local/share/ocs, /etc/profile.d/ocs.sh, /etc/
 ```
 
 Ardından yeni bir terminal açın (veya `source /usr/local/share/ocs/ocs.sh`) ve `ocs edit` çalıştırın.
-Cluster klasörlerini kullanacak kişileri gruba ekleyin: `sudo usermod -aG ocp-admins <kullanıcı>` (yeniden login gerekir).
+Installer'ı çalıştıran kişi (`sudo` kullanıcısı) `ocp-admins` grubuna otomatik eklenir. Diğer kişiler için:
+
+- `/opt/openshift` yoksa ya da kişi grupta değilse, klasör gerektiren komutlar (`ocs init`, `migrate`, `tools`)
+  bunu sudo ile düzeltmeyi önerir: klasörü oluşturur, kişiyi gruba ekler ve grubu `newgrp` ile aynı shell'de
+  hemen aktif eder. Shell yeniden başlar ama cluster seçimi ve login'ler korunur.
+- `ocs join`: kendini gruba ekle ve grubu bu shell'de aktif et.
+- `sudo ocs root-setup [kullanıcı]`: `/opt/openshift`'i (grup, izinler, git) oluştur/onar, kullanıcıyı gruba ekle.
 
 ### Güncelleme
 
@@ -141,6 +147,7 @@ dosyalar `g+rw`). Kök dizin bir git reposudur; yalnızca `install/` ve `manifes
 | `ocs backup etcd [ad\|--all] [--keep N]` | Ready bir control-plane node'da `cluster-backup.sh`, sonucu ssh ile `<yedek kökü>/<ad>/etcd/<tarih>/` altına çeker, son N tanesini tutar (varsayılan 30) |
 | `ocs migrate <ad> <eski-dizin> [--ssh-key f] [--version v] [--apply\|--link]` | Eski kurulum dizinini tanır (auth/, install-config*, metadata.json, state, *.ign, openshift/, ssh anahtarları), önce planı gösterir. `--apply` kopyalar, `--link` ayrıca eski dizini `<dizin>.pre-ocs-<tarih>` yapıp yerine symlink koyar. Pull secret ve BMC şifreleri `secrets/`'a ayrılır |
 | `ocs fix-perms [ad\|--all]` | Grup/izin onarımı (başkasına ait dosyalar için `sudo`) |
+| `ocs join` / `sudo ocs root-setup [kullanıcı]` | Gruba katıl (sudo, `newgrp` ile hemen aktif) / kök dizini oluştur-onar ve kullanıcıyı gruba ekle |
 
 **Yedekleme:** `sudo ./install.sh -s`, `ocs-etcd-backup.timer`'ı (günlük, root olarak) kurar ve etkinleştirir.
 Ayarlar `/etc/ocs/backup.env` içinde: `OCS_BACKUP_ROOT` (ör. NFS bağlama noktası, `<kök>/<cluster>/etcd/<tarih>`),

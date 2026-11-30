@@ -1035,6 +1035,88 @@ _ocs_root_init() {
     chmod 0775 "$r/.git/hooks/pre-commit" "$r/.git/hooks/post-commit"
 }
 
+_ocs_in_group() { # [user]  without user: groups of this process (what file access uses)
+    id -nG ${1:+"$1"} 2>/dev/null | tr ' ' '\n' | grep -qxF "$OCS_GROUP"
+}
+
+# Root only: group, OCS_ROOT (root:group 2770, setgid), git repo + hooks, git safe.directory.
+# Optionally adds a user to the group. Idempotent; install.sh -s uses it too.
+_ocs_root_setup() { # [user-to-add]
+    local u=${1:-} p
+    ((EUID == 0)) || { _ocs_err "must run as root: sudo ocs root-setup"; return 1; }
+    if ! _ocs_has_group "$OCS_GROUP"; then
+        if command -v groupadd >/dev/null 2>&1; then groupadd "$OCS_GROUP"; else addgroup "$OCS_GROUP" >/dev/null; fi ||
+            { _ocs_err "could not create group $OCS_GROUP"; return 1; }
+        _ocs_ok "created group $OCS_GROUP"
+    fi
+    if [[ -n $u && $u != root ]] && ! _ocs_in_group "$u"; then
+        # gpasswd also handles IPA/SSSD users (usermod only knows /etc/passwd)
+        if command -v gpasswd >/dev/null 2>&1; then gpasswd -a "$u" "$OCS_GROUP" >/dev/null
+        elif command -v usermod >/dev/null 2>&1; then usermod -aG "$OCS_GROUP" "$u"
+        else addgroup "$u" "$OCS_GROUP"; fi ||
+            { _ocs_err "could not add $u to $OCS_GROUP (is $OCS_GROUP a local group? getent group $OCS_GROUP)"; return 1; }
+        _ocs_ok "added $u to group $OCS_GROUP"
+    fi
+    install -d -o root -g "$OCS_GROUP" -m 2770 "$OCS_ROOT" && chgrp "$OCS_GROUP" "$OCS_ROOT" && chmod 2770 "$OCS_ROOT" ||
+        { _ocs_err "could not create $OCS_ROOT"; return 1; }
+    _ocs_root_init || _ocs_warn "git repo setup failed"
+    for p in "$OCS_ROOT/.git" "$OCS_ROOT/.gitignore" "$OCS_ROOT/tools"; do
+        [[ -e $p ]] || continue
+        chgrp -R "$OCS_GROUP" "$p" && chmod -R g+rwX,o-rwx "$p"
+        [[ -d $p ]] && find "$p" -type d -exec chmod g+s {} +
+    done
+    if command -v git >/dev/null 2>&1; then
+        # several people write the repo: git must not refuse it ("dubious ownership")
+        git config --system --get-all safe.directory 2>/dev/null | grep -qxF "$OCS_ROOT" ||
+            git config --system --add safe.directory "$OCS_ROOT"
+    fi
+    _ocs_ok "$OCS_ROOT ready (group $OCS_GROUP$(command -v git >/dev/null 2>&1 && echo ', git repo'))"
+}
+
+# Put the current user into OCS_GROUP (sudo) and make the group active in this shell.
+_ocs_group_join() {
+    local me=${USER:-$(id -un)}
+    if ! _ocs_in_group "$me"; then
+        ((EUID == 0)) && { _ocs_root_setup "$me"; return; }
+        command -v sudo >/dev/null 2>&1 || { _ocs_err "ask an admin: usermod -aG $OCS_GROUP $me"; return 1; }
+        _ocs_ask "  Add $me to group $OCS_GROUP with sudo? [Y/n] "
+        [[ ${REPLY,,} == n* ]] && return 1
+        sudo env OCS_ROOT="$OCS_ROOT" OCS_GROUP="$OCS_GROUP" bash "$_OCS_SELF" root-setup "$me" || return 1
+    fi
+    _ocs_in_group && return 0
+    # the group exists in the user database now, but not in this already running shell
+    if [[ -z ${_OCS_EXEC:-} && $- == *i* ]] && command -v newgrp >/dev/null 2>&1; then
+        _ocs_ask "  Activate group $OCS_GROUP in this shell now (restarts it with newgrp, selection is kept)? [Y/n] "
+        if [[ ${REPLY,,} != n* ]]; then
+            _ocs_info "shell restarted with group $OCS_GROUP: repeat your command"
+            exec newgrp "$OCS_GROUP"
+        fi
+    fi
+    _ocs_warn "group $OCS_GROUP becomes active after: newgrp $OCS_GROUP (or a new login)"
+    return 1
+}
+
+# OCS_ROOT must exist and be writable by this shell; offers to create it and to join the group with sudo.
+_ocs_root_ensure() {
+    [[ -d $OCS_ROOT && -w $OCS_ROOT ]] && return 0
+    if [[ ! -e $OCS_ROOT ]]; then
+        if ((EUID == 0)); then _ocs_root_setup; return; fi
+        _ocs_warn "$OCS_ROOT does not exist"
+        command -v sudo >/dev/null 2>&1 || { _ocs_err "create it as root: ocs root-setup <user>"; return 1; }
+        _ocs_ask "  Create it now with sudo (group $OCS_GROUP, ${USER:-$(id -un)} is added to it)? [Y/n] "
+        [[ ${REPLY,,} == n* ]] && return 1
+        sudo env OCS_ROOT="$OCS_ROOT" OCS_GROUP="$OCS_GROUP" bash "$_OCS_SELF" root-setup "${USER:-$(id -un)}" || return 1
+        [[ -w $OCS_ROOT ]] && return 0
+    fi
+    if ! _ocs_in_group; then
+        _ocs_warn "${USER:-$(id -un)} has no write access to $OCS_ROOT (not in group $OCS_GROUP)"
+        _ocs_group_join || return 1
+        [[ -w $OCS_ROOT ]] && return 0
+    fi
+    _ocs_err "$OCS_ROOT is not writable for group $OCS_GROUP (ls -ld $OCS_ROOT); repair: sudo ocs root-setup"
+    return 1
+}
+
 _ocs_git_add() { # cluster-folder
     command -v git >/dev/null 2>&1 && [[ -d $OCS_ROOT/.git ]] || return 0
     git -C "$OCS_ROOT" add -- "${1#"$OCS_ROOT"/}/install" "${1#"$OCS_ROOT"/}/manifests" 2>/dev/null
@@ -1134,9 +1216,7 @@ _ocs_init() { # name [--dirs-only] [--method ipi|upi|assisted|sno] [--version x.
     case $m in ipi | upi | assisted | sno) ;; *) _ocs_err "method must be ipi, upi, assisted or sno"; return 2 ;; esac
     [[ -z $ver || $ver =~ ^[0-9]+\.[0-9]+\.[0-9]+ ]] || { _ocs_err "bad version '$ver'"; return 2; }
     d=$OCS_ROOT/$name
-    [[ -d $OCS_ROOT && -w $OCS_ROOT ]] || {
-        _ocs_err "$OCS_ROOT missing or not writable: run sudo ./install.sh -s and join group $OCS_GROUP (newgrp $OCS_GROUP)"
-        return 1; }
+    _ocs_root_ensure || return 1
 
     # --dirs-only: just the folder layout; also completes an existing folder, never writes files
     if ((dirs)); then
@@ -1322,7 +1402,7 @@ _ocs_tools() { # [version] [--baremetal [cluster]] [--use cluster]
         return 0
     fi
     [[ $ver =~ ^[0-9]+\.[0-9]+\.[0-9]+(-[a-z0-9.]+)?$ ]] || { _ocs_err "bad version '$ver' (e.g. 4.18.3)"; return 2; }
-    [[ -d $OCS_ROOT && -w $OCS_ROOT ]] || { _ocs_err "$OCS_ROOT not writable"; return 1; }
+    _ocs_root_ensure || return 1
     case $(uname -m) in
         x86_64) sfx=linux arch=x86_64 ;;
         aarch64 | arm64) sfx=linux-arm64 arch=aarch64 ;;
@@ -1646,7 +1726,7 @@ _ocs_migrate() { # cluster src-dir [--ssh-key file] [--version x.y.z] [--apply] 
     printf '   %s+ install/install-config.yaml with {{PULL_SECRET}}, secrets/pull-secret.json extracted%s\n' "$_oc_d" "$_oc_0" >&2
     ((apply)) || { _ocs_info "dry run. Re-run with --apply (copy) or --link (copy, then replace $src by a symlink)"; return 0; }
 
-    [[ -d $OCS_ROOT && -w $OCS_ROOT ]] || { _ocs_err "$OCS_ROOT missing or not writable"; return 1; }
+    _ocs_root_ensure || return 1
     (
         umask 007
         for k in "${_OCS_SUBDIRS[@]}"; do mkdir -p "$d/$k" || exit 1; done
@@ -1769,6 +1849,8 @@ ${b}${c}⎈ ocs${z} ${d}v$OCS_VERSION — OpenShift Cluster Switcher${z}
   ${b}ocs backup etcd${z} [name|--all] [--keep N]
                             etcd snapshot via a control-plane node (daily timer: ocs-etcd-backup.timer)
   ${b}ocs fix-perms${z} [name|--all]  group-share a folder ($OCS_GROUP)
+  ${b}sudo ocs root-setup${z} [user]  create/repair $OCS_ROOT (group, git); adds [user] to $OCS_GROUP
+  ${b}ocs join${z}                  add yourself to $OCS_GROUP (sudo) and activate it in this shell
   ${b}ocs version${z}               installed version and the file this shell has loaded
   ${b}ocs reload${z}                reload ocs in this shell (automatic after an update)
   ${b}ocs help${z}                  this help
@@ -1842,6 +1924,8 @@ ocs() {
         migrate) _ocs_migrate "$@" ;;
         fix-perms) _ocs_fix_perms "$@" ;;
         root-init) _ocs_root_init ;;
+        root-setup) _ocs_root_setup "$@" ;;
+        join | join-group) _ocs_group_join && _ocs_ok "${USER:-$(id -un)} is in group $OCS_GROUP" ;;
         -*) _ocs_err "unknown option $cmd"; _ocs_help; return 2 ;;
         *) _ocs_select "$cmd" ;;
     esac

@@ -143,32 +143,21 @@ else
 fi
 
 # ------------------------------------------------- cluster folders (system) ---
-has_group() { if command -v getent >/dev/null 2>&1; then getent group "$1" >/dev/null; else grep -q "^$1:" /etc/group; fi; }
 group_members() { { getent group "$1" 2>/dev/null || grep "^$1:" /etc/group; } | head -1 | cut -d: -f4; }
 
 if [[ $MODE == system ]]; then
-    if ! has_group "$GROUP"; then
-        if command -v groupadd >/dev/null 2>&1; then groupadd "$GROUP"; else addgroup "$GROUP" >/dev/null; fi
-        fix "created group $GROUP (add admins: usermod -aG $GROUP <user>)"
-    else
-        ok "group $GROUP: $(group_members "$GROUP")"
+    # group, root folder, git repo + hooks, safe.directory (shared with `ocs root-setup`);
+    # the person running the installer (sudo user, else the login user) joins the group
+    me=${SUDO_USER:-$(logname 2>/dev/null || true)}
+    [[ $me == root ]] && me=''
+    OCS_ROOT=$ROOT_DIR OCS_GROUP=$GROUP "$LIB" root-setup "$me" || die "could not prepare $ROOT_DIR"
+    ok "group $GROUP: $(group_members "$GROUP")"
+    if [[ -n $me ]] && ! id -nG "$me" 2>/dev/null | tr ' ' '\n' | grep -qxF "$GROUP"; then
+        warn "$me could not be added to $GROUP"
+    elif [[ -n $me ]]; then
+        JOIN_HINT="  $me: activate the group in open shells with ${B}newgrp $GROUP${Z} (or ocs join), or log in again"
     fi
-    install -d -o root -g "$GROUP" -m 2770 "$ROOT_DIR"
-    chgrp "$GROUP" "$ROOT_DIR" && chmod 2770 "$ROOT_DIR"
-    OCS_ROOT=$ROOT_DIR OCS_GROUP=$GROUP "$LIB" root-init || warn "root-init failed"
-    for p in "$ROOT_DIR/.git" "$ROOT_DIR/.gitignore" "$ROOT_DIR/tools"; do
-        if [[ -e $p ]]; then chgrp -R "$GROUP" "$p" && chmod -R g+rwX,o-rwx "$p"; fi
-    done
-    [[ -d $ROOT_DIR/.git ]] && find "$ROOT_DIR/.git" "$ROOT_DIR/tools" -type d -exec chmod g+s {} + 2>/dev/null
-    if command -v git >/dev/null 2>&1; then
-        # folders are written by several people: git must not refuse the repo ("dubious ownership")
-        if ! git config --system --get-all safe.directory 2>/dev/null | grep -qxF "$ROOT_DIR"; then
-            git config --system --add safe.directory "$ROOT_DIR"
-        fi
-        ok "cluster folders $ROOT_DIR (git repo, group $GROUP)"
-    else
-        warn "git not installed: $ROOT_DIR is not versioned (dnf install git, then re-run)"
-    fi
+    command -v git >/dev/null 2>&1 || warn "git not installed: $ROOT_DIR is not versioned (dnf install git, then re-run)"
 
     # daily etcd backup timer
     if [[ ! -e /etc/ocs/backup.env ]]; then
@@ -264,6 +253,10 @@ for h in "${homes[@]}"; do
     fi
 done
 
+if [[ $MODE == user && ! -d $ROOT_DIR ]]; then
+    warn "cluster folders ($ROOT_DIR) need root once: sudo ./install.sh -s  (or: sudo ocs root-setup $USER)"
+fi
+
 hash -r 2>/dev/null || true
 installed=$("$BIN" version 2>/dev/null | head -1 || true)
 [[ $installed == "ocs $new_ver"* ]] || warn "'$BIN version' returned: ${installed:-nothing}"
@@ -275,4 +268,5 @@ ${B}ocs v$new_ver installed ($MODE)${Z}
   Shells still running an older version need one reload:
       ${B}source $LIB${Z}      ${D}(or open a new shell / exec bash -l)${Z}
 EOF
+[[ -n ${JOIN_HINT:-} ]] && printf '%s\n' "$JOIN_HINT"
 command -v fzf >/dev/null 2>&1 || printf '  %sTip: install fzf for a fuzzy picker with live preview.%s\n' "$D" "$Z"
