@@ -297,7 +297,7 @@ _ocs_pick() {
         # shellcheck disable=SC2054
         local -a opts=(--ansi --delimiter=$'\t' --with-nth=2,3,4 --nth=2 --tabstop=1 --height=60% --min-height=12
             --layout=reverse --border=rounded --info=inline --prompt="⎈ $title ❯ "
-            --query="$query" --header='enter: select · esc: cancel')
+            --query="$query" --header="enter: select · esc: cancel${_OCS_PICK_HDR:+$'\n'$_OCS_PICK_HDR}")
         # shellcheck disable=SC2054
         [[ -n $preview ]] && opts+=(--preview="$preview" --preview-window=down,6,wrap)
         REPLY=$(printf '%s\n' "$@" | fzf "${opts[@]}") || return 1
@@ -363,7 +363,7 @@ _ocs_menu() {
 
         read -r rows _ < <(stty size </dev/tty 2>/dev/null)
         [[ $rows =~ ^[0-9]+$ ]] || rows=24
-        list=$((rows - 5))
+        list=$((rows - 5 - (${#_OCS_PICK_HDR} > 0)))
         ((list < 3)) && list=3
         ((sel < top)) && top=$sel
         ((sel >= top + list)) && top=$((sel - list + 1))
@@ -371,6 +371,7 @@ _ocs_menu() {
         out=$'\e[H\e[2J'
         out+=" ${_oc_b}${_oc_c}⎈ ${title}${_oc_0}  ${_oc_d}${n}/${#keys[@]}${_oc_0}"$'\n'
         out+=" ${_oc_y}❯${_oc_0} ${query}${_oc_d}▏${_oc_0}"$'\n\n'
+        [[ -n ${_OCS_PICK_HDR:-} ]] && out+="   ${_oc_d}${_OCS_PICK_HDR}${_oc_0}"$'\n'
         for ((j = top; j < n && j < top + list; j++)); do
             if ((j == sel)); then
                 out+=" ${_oc_c}${_oc_b}▶${_oc_0} ${disp[vis[j]]}"$'\n'
@@ -424,7 +425,7 @@ _ocs_menu() {
 }
 
 _ocs_pick_cluster() { # query -> REPLY index
-    local i items=() preview=''
+    local i items=() preview='' _OCS_PICK_HDR=''
     _OCS_ST=()
     if [[ $OCS_PICK_STATUS == 1 ]]; then
         [[ -t 2 ]] && printf '%s⎈ checking %s clusters…%s\r' "$_oc_d" "${#_OCS_N[@]}" "$_oc_0" >&2
@@ -440,6 +441,8 @@ _ocs_pick_cluster() { # query -> REPLY index
         _ocs_line "$i" "${_OCS_ST[i]:-}"
         items+=("$i"$'\t'"$_L_PRE"$'\t'"$_L_NAME"$'\t'"$_L_POST"$'\t'"${_OCS_A[i]}"$'\t'"$kc")
     done
+    _ocs_hdr "$((${#_OCS_ST[@]} > 0))"
+    _OCS_PICK_HDR=$REPLY
     preview='printf "API         : %s\nCredentials : %s\nreadyz      : " {5} {6}; '
     preview+='curl -sk -m 2 {5}/readyz 2>/dev/null || echo unreachable'
     local cur=''
@@ -819,6 +822,14 @@ _ocs_probe() { # timeout
     rm -rf -- "$tmp"
 }
 
+# column header matching _ocs_line (mark, badge, name, host[, status cells], description) -> REPLY
+_ocs_hdr() { # with-status-columns(0|1)
+    local cells=''
+    ((${1:-0})) && printf -v cells '%-9s  %-9s  %-22s  %-8s  ' API:6443 OAUTH:443 USER VERSION
+    # coloured badges are " PROD ", plain ones "[PROD]": the label starts one column in
+    printf -v REPLY '  %-*s %-*s  %-*s  %s%s' $((_OCS_EW + 2)) " ENV" "$_OCS_NW" NAME "$_OCS_HW" "API HOST" "$cells" DESCRIPTION
+}
+
 _ocs_status() {
     local i
     _ocs_load || return 1
@@ -827,9 +838,8 @@ _ocs_status() {
     _ocs_info "checking ${#_OCS_N[@]} clusters (timeout ${OCS_TIMEOUT}s)…"
     _ocs_probe "$OCS_TIMEOUT"
     _ocs_widths
-    # header aligned with _ocs_line: mark(2) badge(EW+2) ' ' name '  ' host '  ' cells
-    printf '%s  %-*s %-*s  %-*s  %-9s  %-9s  %-22s  %-8s  %s%s\n' "$_oc_d" $((_OCS_EW + 2)) ENV "$_OCS_NW" NAME \
-        "$_OCS_HW" "API HOST" API:6443 OAUTH:443 USER VERSION DESCRIPTION "$_oc_0"
+    _ocs_hdr 1
+    printf '%s%s%s\n' "$_oc_d" "$REPLY" "$_oc_0"
     for i in "${!_OCS_N[@]}"; do
         _ocs_line "$i" "${_OCS_ST[i]}"
         printf '%s\n' "$REPLY"
@@ -1895,7 +1905,7 @@ ${b}${c}⎈ ocs${z} ${d}v$OCS_VERSION — OpenShift Cluster Switcher${z}
   ${b}ocs fix-perms${z} [name|--all]  group-share a folder ($OCS_GROUP)
   ${b}sudo ocs root-setup${z} [user]  create/repair $OCS_ROOT (group, git); adds [user] to $OCS_GROUP
   ${b}ocs join${z}                  add yourself to $OCS_GROUP (sudo) and activate it in this shell
-  ${b}ocs history${z} [-n N] [-c cluster] [-g text]
+  ${b}ocs history${z} [-n N] [-c cluster] [-g text] [-v]
                             command log (ocs + all commands while a cluster is selected)
   ${b}ocs version${z}               installed version and the file this shell has loaded
   ${b}ocs reload${z}                reload ocs in this shell (automatic after an update)
@@ -1982,15 +1992,18 @@ ocs() {
 
 # ------------------------------------------------------------------ history ---
 
-_ocs_hist_write() { # start-epoch duration rc cluster ns command
+# one line per command:
+#   <time> <tz>  cluster=  ns=  user=<OCP user>  rc=  dur=  owner=<person>  linux=<account>  session=  cmd=<command>
+_ocs_hist_write() { # start-epoch duration rc cluster ns ocp-user command
     [[ $OCS_HISTORY == 1 ]] || return 0
-    local cmd=${6//$'\n'/ ⏎ } f=$OCS_STATE_DIR/history.log USER=${USER:-$(id -un 2>/dev/null)}
+    local cmd=${7//$'\n'/ ⏎ } f=$OCS_STATE_DIR/history.log lu=${USER:-$(id -un 2>/dev/null)} ou=${6:--}
     cmd=${cmd//$'\t'/ }
+    ou=${ou// /_}
     _ocs_mkdir "$OCS_STATE_DIR" || return 0
-    (umask 077 && printf '%(%F %T %z)T  owner=%s  user=%s  session=%s  cluster=%s  ns=%s  rc=%s  %ss  %s\n' "$1" \
-        "${_OCS_OWNER:-?}" "${USER:-?}" "${OCS_SESSION:-?}" "${4:--}" "${5:--}" "$3" "$2" "$cmd" >>"$f") 2>/dev/null
+    (umask 077 && printf '%(%F %T %z)T  cluster=%s  ns=%s  user=%s  rc=%s  dur=%ss  owner=%s  linux=%s  session=%s  cmd=%s\n' "$1" \
+        "${4:--}" "${5:--}" "$ou" "$3" "$2" "${_OCS_OWNER:-?}" "${lu:-?}" "${OCS_SESSION:-?}" "$cmd" >>"$f") 2>/dev/null
     if [[ $OCS_HISTORY_SYSLOG == 1 ]] && command -v logger >/dev/null 2>&1; then
-        logger -t ocs-history -- "owner=${_OCS_OWNER:-?} user=${USER:-?} from=${SSH_CLIENT%% *} session=${OCS_SESSION:-?} cluster=${4:--} ns=${5:--} rc=$3 dur=${2}s cmd=$cmd" 2>/dev/null
+        logger -t ocs-history -- "cluster=${4:--} ns=${5:--} user=$ou rc=$3 dur=${2}s owner=${_OCS_OWNER:-?} linux=${lu:-?} from=${SSH_CLIENT%% *} session=${OCS_SESSION:-?} cmd=$cmd" 2>/dev/null
     fi
     return 0
 }
@@ -2000,7 +2013,8 @@ _ocs_hist_exec() { # rc
     [[ -n ${_OCS_EXEC_CMD:-} ]] || return 0
     local now
     printf -v now '%(%s)T' -1
-    _ocs_hist_write "$((now - (SECONDS - _OCS_EXEC_T0)))" "$((SECONDS - _OCS_EXEC_T0))" "$1" "${OCS_CLUSTER:--}" "${_OCS_NS:--}" "$_OCS_EXEC_CMD"
+    _ocs_hist_write "$((now - (SECONDS - _OCS_EXEC_T0)))" "$((SECONDS - _OCS_EXEC_T0))" "$1" "${OCS_CLUSTER:--}" \
+        "${_OCS_NS:--}" "${OCS_WHO:--}" "$_OCS_EXEC_CMD"
     _OCS_EXEC_CMD=''
 }
 
@@ -2012,43 +2026,108 @@ _ocs_hist_rotate() {
     return 0
 }
 
-_ocs_history() { # [-n N] [-c cluster] [-g text] [--raw]
-    local cnt=50 cl='' g='' raw=0 f=$OCS_STATE_DIR/history.log line ts rest c rc dur cmd re
+_ocs_history_usage() {
+    cat <<EOF
+usage: ocs history [-n N] [-c cluster] [-g text] [-v] [--raw]
+  -n N        last N entries (default 50)
+  -c cluster  only entries of this cluster (substring)
+  -g text     only entries containing text (case-insensitive)
+  -v          also show person, Linux account and session
+  --raw       print the log lines as stored
+  log: $OCS_STATE_DIR/history.log (+ .1), syslog tag ocs-history
+EOF
+}
+
+# pad by characters, not bytes ("→", "✓" are multi-byte)
+_ocs_padr() { # text width -> REPLY
+    REPLY=$1
+    ((${#REPLY} < $2)) && REPLY+=$(printf '%*s' $(($2 - ${#REPLY})) '')
+    return 0
+}
+
+_ocs_history() { # [-n N] [-c cluster] [-g text] [-v] [--raw]
+    local cnt=50 cl='' g='' raw=0 verbose=0 f=$OCS_STATE_DIR/history.log line i k w re_new re_old
+    local -a T=() C=() N=() U=() R=() D=() O=() L=() S=() X=() h=() wd=()
     while (($#)); do
         case $1 in
-            -n) cnt=$2; shift ;;
-            -c) cl=$2; shift ;;
-            -g) g=$2; shift ;;
+            -n) cnt=${2:-}; shift ;;
+            -c) cl=${2:-}; shift ;;
+            -g) g=${2:-}; shift ;;
+            -v | --verbose) verbose=1 ;;
             --raw) raw=1 ;;
+            -h | --help) _ocs_history_usage; return 0 ;;
             -[0-9]*) cnt=${1#-} ;;
-            *) _ocs_err "usage: ocs history [-n N] [-c cluster] [-g text] [--raw]"; return 2 ;;
+            *) _ocs_history_usage >&2; return 2 ;;
         esac
         shift
     done
     [[ $cnt =~ ^[0-9]+$ ]] || { _ocs_err "-n needs a number"; return 2; }
-    [[ -r $f ]] || { _ocs_info "no history yet ($f)"; return 0; }
-    re='^([0-9-]+ [0-9:]+) [+-][0-9]+  (owner=[^ ]+)  user=[^ ]+  session=[^ ]+  cluster=([^ ]+)  ns=([^ ]+)  rc=([^ ]+)  ([0-9-]+)s  (.*)$'
-    {
-        [[ -r $f.1 ]] && cat -- "$f.1"
-        cat -- "$f"
-    } | { if [[ -n $cl ]]; then grep -F -- "cluster=$cl"; else cat; fi; } |
-        { if [[ -n $g ]]; then grep -iF -- "$g"; else cat; fi; } | tail -n "$cnt" |
-        while IFS= read -r line; do
-            if ((raw)) || [[ ! $line =~ $re ]]; then printf '%s\n' "$line"; continue; fi
-            ts=${BASH_REMATCH[1]} rest=${BASH_REMATCH[2]#owner=} c=${BASH_REMATCH[3]}
-            rc=${BASH_REMATCH[5]} dur=${BASH_REMATCH[6]} cmd=${BASH_REMATCH[7]}
-            if [[ $rc == 0 ]]; then rc="${_oc_g}✓${_oc_0}"; else rc="${_oc_r}✗ $rc${_oc_0}"; fi
-            # pad by characters (printf counts bytes, "→" is multi-byte)
-            c="$c:${BASH_REMATCH[4]}"
-            c="$c$(printf '%*s' $((26 - ${#c} > 0 ? 26 - ${#c} : 0)) '')"
-            printf '%s%s%s  %-14.14s  %s%s%s %-6s %s%4ss%s  %s%s%s\n' "$_oc_d" "$ts" "$_oc_0" "$rest" \
-                "$_oc_c" "$c" "$_oc_0" "$rc" "$_oc_d" "$dur" "$_oc_0" "$_oc_b" "$cmd" "$_oc_0"
+    [[ -r $f || -r $f.1 ]] || { _ocs_info "no history yet ($f)"; return 0; }
+    re_new='^([0-9-]+ [0-9:]+) [+-][0-9]+  cluster=([^ ]*)  ns=([^ ]*)  user=([^ ]*)  rc=([^ ]*)  dur=([^ ]*)  owner=([^ ]*)  linux=([^ ]*)  session=([^ ]*)  cmd=(.*)$'
+    re_old='^([0-9-]+ [0-9:]+) [+-][0-9]+  owner=([^ ]*)  user=([^ ]*)  session=([^ ]*)  cluster=([^ ]*)  ns=([^ ]*)  rc=([^ ]*)  ([0-9-]+)s  (.*)$'
+    while IFS= read -r line; do
+        if ((raw)); then printf '%s\n' "$line"; continue; fi
+        if [[ $line =~ $re_new ]]; then
+            T+=("${BASH_REMATCH[1]}") C+=("${BASH_REMATCH[2]}") N+=("${BASH_REMATCH[3]}") U+=("${BASH_REMATCH[4]}")
+            R+=("${BASH_REMATCH[5]}") D+=("${BASH_REMATCH[6]}") O+=("${BASH_REMATCH[7]}") L+=("${BASH_REMATCH[8]}")
+            S+=("${BASH_REMATCH[9]}") X+=("${BASH_REMATCH[10]}")
+        elif [[ $line =~ $re_old ]]; then   # format of ocs <= 0.1.0 (no OCP user)
+            T+=("${BASH_REMATCH[1]}") O+=("${BASH_REMATCH[2]}") L+=("${BASH_REMATCH[3]}") S+=("${BASH_REMATCH[4]}")
+            C+=("${BASH_REMATCH[5]}") N+=("${BASH_REMATCH[6]}") R+=("${BASH_REMATCH[7]}") D+=("${BASH_REMATCH[8]}s")
+            U+=(-) X+=("${BASH_REMATCH[9]}")
+        else
+            continue
+        fi
+        i=$((${#T[@]} - 1))
+        if [[ -n $cl && ${C[i]} != *"$cl"* ]]; then
+            unset 'T[i]' 'C[i]' 'N[i]' 'U[i]' 'R[i]' 'D[i]' 'O[i]' 'L[i]' 'S[i]' 'X[i]'
+            T=("${T[@]}") C=("${C[@]}") N=("${N[@]}") U=("${U[@]}") R=("${R[@]}") D=("${D[@]}")
+            O=("${O[@]}") L=("${L[@]}") S=("${S[@]}") X=("${X[@]}")
+        fi
+    done < <({ [[ -r $f.1 ]] && cat -- "$f.1"; [[ -r $f ]] && cat -- "$f"; } |
+        { if [[ -n $g ]]; then grep -iF -- "$g"; else cat; fi; } |
+        { if [[ -n $cl ]]; then grep -F -- "$cl"; else cat; fi; } | tail -n $((cnt * 4 + 50)))
+    ((raw)) && return 0
+    ((${#T[@]})) || { _ocs_info "no matching entries"; return 0; }
+
+    # last N, then column widths from what is shown
+    k=$((${#T[@]} > cnt ? ${#T[@]} - cnt : 0))
+    h=(TIME CLUSTER NAMESPACE "OCP USER" RESULT DURATION OWNER LINUX SESSION)
+    for i in "${!h[@]}"; do wd[i]=${#h[i]}; done
+    wd[0]=19 wd[4]=6
+    for ((i = k; i < ${#T[@]}; i++)); do
+        for w in 1:C 2:N 3:U 5:D 6:O 7:L 8:S; do
+            local -n col=${w#*:}
+            ((${#col[i]} > wd[${w%%:*}])) && wd[${w%%:*}]=${#col[i]}
+            unset -n col
         done
+    done
+    line=''
+    for i in 0 1 2 3 4 5; do _ocs_padr "${h[i]}" "${wd[i]}"; line+="$REPLY  "; done
+    if ((verbose)); then for i in 6 7 8; do _ocs_padr "${h[i]}" "${wd[i]}"; line+="$REPLY  "; done; fi
+    printf '%s%sCOMMAND%s\n' "$_oc_d" "$line" "$_oc_0"
+    for ((i = k; i < ${#T[@]}; i++)); do
+        line="$_oc_d${T[i]}$_oc_0  "
+        _ocs_padr "${C[i]}" "${wd[1]}"; line+="$_oc_c$REPLY$_oc_0  "
+        _ocs_padr "${N[i]}" "${wd[2]}"; line+="$_oc_c$REPLY$_oc_0  "
+        _ocs_padr "${U[i]}" "${wd[3]}"; line+="$_oc_g$REPLY$_oc_0  "
+        if [[ ${R[i]} == 0 ]]; then _ocs_padr "✓ ok" "${wd[4]}"; line+="$_oc_g$REPLY$_oc_0  "
+        else _ocs_padr "✗ ${R[i]}" "${wd[4]}"; line+="$_oc_r$REPLY$_oc_0  "; fi
+        line+="$_oc_d$(printf '%*s' "${wd[5]}" "${D[i]}")$_oc_0  "
+        if ((verbose)); then
+            for w in 6:O 7:L 8:S; do
+                local -n col=${w#*:}
+                _ocs_padr "${col[i]}" "${wd[${w%%:*}]}"; line+="$REPLY  "
+                unset -n col
+            done
+        fi
+        printf '%s%s%s%s\n' "$line" "$_oc_b" "${X[i]}" "$_oc_0"
+    done
 }
 
 # ------------------------------------------------------------------ prompt ---
 #
-# ┌─ okdtbox01  Fatih.Solen:default  ~/dir  2026-12-02 11:17:38
+# ┌─ prod-ist  fatih.solen:default  ~/dir  2026-12-02 11:17:38
 # └─ $            (non-UTF-8 locale:  "> $" without the frame)
 
 _ocs_prompt_hook() {
@@ -2069,7 +2148,7 @@ _ocs_prompt_hook() {
                 [[ -n ${_OCS_T0:-} ]] && dur=$((SECONDS - _OCS_T0))
                 cl=${_OCS_H_CL:--}
                 [[ ${OCS_CLUSTER:-} != "${_OCS_H_CL:-}" ]] && cl+="→${OCS_CLUSTER:--}"
-                _ocs_hist_write "$((now - ${dur/-/0}))" "$dur" "$rc" "$cl" "${_OCS_H_NS:--}" "$cmd"
+                _ocs_hist_write "$((now - ${dur/-/0}))" "$dur" "$rc" "$cl" "${_OCS_H_NS:--}" "${_OCS_H_WHO:--}" "$cmd"
             fi
         fi
         _OCS_T0=''
@@ -2089,14 +2168,14 @@ _ocs_prompt_hook() {
     else
         _OCS_NS=''
     fi
-    _OCS_H_CL=${OCS_CLUSTER:-} _OCS_H_NS=${_OCS_NS:-}
+    _OCS_H_CL=${OCS_CLUSTER:-} _OCS_H_NS=${_OCS_NS:-} _OCS_H_WHO=${OCS_CLUSTER:+${OCS_WHO:-}}
     return $rc
 }
 
 _ocs_prompt_install() {
     local tpl top bot g='' z='' blue='' dim='' loc=${LC_ALL:-${LC_CTYPE:-${LANG:-}}}
     if [[ -z ${NO_COLOR:-} ]]; then
-        g='\[\e[1;32m\]' z='\[\e[0m\]' blue='\[\e[0;34m\]' dim='\[\e[2m\]'
+        g='\[\e[1;32m\]' z='\[\e[0m\]' blue='\[\e[1;94m\]' dim='\[\e[2m\]'
     fi
     if [[ ${loc,,} == *utf-8* || ${loc,,} == *utf8* ]]; then
         # without a cluster badge keep one space between the frame and the folder

@@ -105,7 +105,7 @@ ocs ns                   # namespace seçici
 ocs ns myapp             # doğrudan namespace
 ocs ls [-m regex]        # cluster listesi ve credential durumu
 ocs status [-m regex]    # tüm cluster'ların paralel kontrolü: API (6443 /readyz), OAuth (443 /healthz), oc whoami, sürüm
-ocs history [-n N] [-c cluster] [-g metin]   # zaman damgalı komut geçmişi
+ocs history [-n N] [-c cluster] [-g metin] [-v]   # zaman damgalı komut geçmişi (tablo; -v: kişi, Linux hesabı, oturum)
 ocs current              # aktif cluster, kullanıcı, namespace, KUBECONFIG
 ocs select stage         # geçişin uzun hâli (alias: use)
 ocs login dev-01         # kullanıcı adı ve şifre sorar (sertifika sorusu yok); sadece bu terminal
@@ -195,7 +195,7 @@ git -C /opt/openshift commit -m "import prod-ist"
 | `OCS_PROMPT_USER` | `1` | Prompt rozetinde oturum açmış kullanıcıyı göster |
 | `OCS_LOGIN_ARGS` | | `oc login` için ek argümanlar |
 | `OCS_OWNER` | | Paylaşılan kullanıcılarda gerçek kişiyi belirtir (aşağıya bakın) |
-| `OCS_HISTORY` | `1` | `ocs` komutlarını ve cluster seçiliyken çalıştırılan tüm komutları `~/.local/state/ocs/history.log`'a yaz (zaman, kişi, oturum, cluster:ns, rc, süre) |
+| `OCS_HISTORY` | `1` | `ocs` komutlarını ve cluster seçiliyken çalıştırılan tüm komutları `~/.local/state/ocs/history.log`'a yaz (zaman, cluster, namespace, OCP kullanıcısı, sonuç, süre, kişi, Linux hesabı, oturum) |
 | `OCS_HISTORY_SYSLOG` | `1` | Geçmiş satırlarını syslog'a da gönder (`logger -t ocs-history`) |
 | `OCS_HISTORY_MAX_MB` | `20` | Bu boyutun üstünde `history.log` → `history.log.1` |
 | `OCS_ROOT` | `/opt/openshift` | Cluster klasörlerinin kökü |
@@ -228,7 +228,7 @@ demo/run.sh rm                       # demo'yu kaldırır
 ## Ek öneriler
 
 1. **`kni` ile doğrudan SSH yapılıyorsa kişiyi taşıyın.** `logname` bu durumda `kni` döner. İstemci tarafında
-   `ssh -o SetEnv=OCS_OWNER=fatih kni@host` kullanın ve sunucuda `sshd_config` içine `AcceptEnv OCS_OWNER` ekleyin.
+   `ssh -o SetEnv=OCS_OWNER=fatih.solen kni@host` kullanın ve sunucuda `sshd_config` içine `AcceptEnv OCS_OWNER` ekleyin.
    Böylece audit log'da kişi görünür. Daha da iyisi: herkes kendi kullanıcısıyla
    girsin, installer kubeconfig'lerini bir grup (ör. `ocp-admins`, mod `0640`) ile paylaşın.
 2. **Installer kubeconfig'leri (system:admin) acil durum anahtarıdır.** Günlük işler için OAuth/LDAP + `login` modu
