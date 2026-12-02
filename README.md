@@ -16,9 +16,11 @@ Prompt iki satırdır: cluster rozeti (prod = kırmızı, stage = koyu turkuaz, 
 oturum açmış kullanıcı:namespace, bulunulan dizin ve tarih/saat; komut ikinci satıra yazılır:
 
 ```
- prod-ist  fatih.solen:myapp  /opt/openshift/prod-ist  2026-12-02 11:17:38
-⮑ $ oc get pods
+┌─ prod-ist  fatih.solen:myapp  /opt/openshift/prod-ist  2026-12-02 11:17:38
+└─ $ oc get pods
 ```
+
+Terminalin locale'i UTF-8 değilse çerçeve çizilmez, ikinci satır `> $` olur.
 
 Cluster seçili değilken ilk satırda sadece dizin ve saat görünür. `OCS_PROMPT=0` orijinal prompt'u geri getirir.
 

@@ -2048,8 +2048,8 @@ _ocs_history() { # [-n N] [-c cluster] [-g text] [--raw]
 
 # ------------------------------------------------------------------ prompt ---
 #
-#  okdtbox01  Fatih.Solen:default  ~/dir  2026-12-02 11:17:38
-# ⮑ $
+# ┌─ okdtbox01  Fatih.Solen:default  ~/dir  2026-12-02 11:17:38
+# └─ $            (non-UTF-8 locale:  "> $" without the frame)
 
 _ocs_prompt_hook() {
     local rc=$? n cmd now dur cl HISTTIMEFORMAT=
@@ -2094,12 +2094,18 @@ _ocs_prompt_hook() {
 }
 
 _ocs_prompt_install() {
-    local tpl
+    local tpl top bot g='' z='' blue='' dim='' loc=${LC_ALL:-${LC_CTYPE:-${LANG:-}}}
     if [[ -z ${NO_COLOR:-} ]]; then
-        tpl='${_OCS_PL1}\[\e[0;34m\]\w\[\e[0m\]  \[\e[2m\]\D{%Y-%m-%d %H:%M:%S}\[\e[0m\]\n\[\e[1;32m\]⮑\[\e[0m\] \$ '
-    else
-        tpl='${_OCS_PL1}\w  \D{%Y-%m-%d %H:%M:%S}\n⮑ \$ '
+        g='\[\e[1;32m\]' z='\[\e[0m\]' blue='\[\e[0;34m\]' dim='\[\e[2m\]'
     fi
+    if [[ ${loc,,} == *utf-8* || ${loc,,} == *utf8* ]]; then
+        # without a cluster badge keep one space between the frame and the folder
+        top="$g┌─$z"'${_OCS_PL1:- }' bot="$g└─$z"
+    else
+        # box-drawing characters need a UTF-8 terminal
+        top='${_OCS_PL1}' bot="$g>$z"
+    fi
+    tpl="$top$blue"'\w'"$z  $dim"'\D{%Y-%m-%d %H:%M:%S}'"$z"'\n'"$bot"' \$ '
     if [[ $OCS_PROMPT == 1 ]]; then
         if [[ $PS1 != *_OCS_PL1* ]]; then
             # remember the user's prompt (without the badge prefix of older ocs versions)
