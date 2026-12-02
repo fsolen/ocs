@@ -12,11 +12,15 @@ yönetmek için renkli TUI cluster seçici. Saf bash (≥ 4), ek bağımlılığ
     PROD   prod-ist  api.prod-ist.example.com:6443  Production Istanbul
 ```
 
-Prompt'a renkli bir rozet eklenir (prod = kırmızı, stage = sarı, test = yeşil, dev = cyan, lab = mavi):
+Prompt iki satırdır: cluster rozeti (prod = kırmızı, stage = koyu turkuaz, test = yeşil, dev = cyan, lab = mavi),
+oturum açmış kullanıcı:namespace, bulunulan dizin ve tarih/saat; komut ikinci satıra yazılır:
 
 ```
- prod-ist fatih.solen:myapp $ oc get pods
+ prod-ist  fatih.solen:myapp  /opt/openshift/prod-ist  2026-12-02 11:17:38
+⮑ $ oc get pods
 ```
+
+Cluster seçili değilken ilk satırda sadece dizin ve saat görünür. `OCS_PROMPT=0` orijinal prompt'u geri getirir.
 
 ## Neden güvenli? (paylaşılan `kni` / cluster-adlı kullanıcılar)
 
@@ -83,6 +87,8 @@ dev-01     | dev   | https://api.dev-01.example.com:6443    | login             
 - **kubeconfig = `login`**: statik kimlik yoktur. Bu cluster'a geçince doğrudan kullanıcı adı, ardından şifre sorulur.
 - `ocs login` yalnızca `login` tanımlı cluster'larda çalışır; statik kubeconfig'li cluster'lar o dosyayı kullanır.
 - Arama ve eşleşme yalnızca **cluster adına** göre yapılır; açıklama alanı aranmaz.
+- **6. sütun (isteğe bağlı)**: OAuth adresi. `ocs status` 443 kontrolünü ve `ocs login` öncesi uyarıyı bu adresle yapar.
+  Boşsa API adresinden türetilir: `api.<cluster>.<domain>` → `https://oauth-openshift.apps.<cluster>.<domain>`.
 - **env** rengi ve prod korumasını belirler: `prod*`, `prd*` ve `live` prod sayılır.
 
 ## Kullanım
@@ -96,7 +102,8 @@ ocs -                    # önceki cluster'a dön (namespace'i de hatırlar)
 ocs ns                   # namespace seçici
 ocs ns myapp             # doğrudan namespace
 ocs ls [-m regex]        # cluster listesi ve credential durumu
-ocs status [-m regex]    # tüm cluster'ların paralel kontrolü: /readyz, oc whoami, OCP versiyonu
+ocs status [-m regex]    # tüm cluster'ların paralel kontrolü: API (6443 /readyz), OAuth (443 /healthz), oc whoami, sürüm
+ocs history [-n N] [-c cluster] [-g metin]   # zaman damgalı komut geçmişi
 ocs current              # aktif cluster, kullanıcı, namespace, KUBECONFIG
 ocs select stage         # geçişin uzun hâli (alias: use)
 ocs login dev-01         # kullanıcı adı ve şifre sorar (sertifika sorusu yok); sadece bu terminal
@@ -186,6 +193,9 @@ git -C /opt/openshift commit -m "import prod-ist"
 | `OCS_PROMPT_USER` | `1` | Prompt rozetinde oturum açmış kullanıcıyı göster |
 | `OCS_LOGIN_ARGS` | | `oc login` için ek argümanlar |
 | `OCS_OWNER` | | Paylaşılan kullanıcılarda gerçek kişiyi belirtir (aşağıya bakın) |
+| `OCS_HISTORY` | `1` | `ocs` komutlarını ve cluster seçiliyken çalıştırılan tüm komutları `~/.local/state/ocs/history.log`'a yaz (zaman, kişi, oturum, cluster:ns, rc, süre) |
+| `OCS_HISTORY_SYSLOG` | `1` | Geçmiş satırlarını syslog'a da gönder (`logger -t ocs-history`) |
+| `OCS_HISTORY_MAX_MB` | `20` | Bu boyutun üstünde `history.log` → `history.log.1` |
 | `OCS_ROOT` | `/opt/openshift` | Cluster klasörlerinin kökü |
 | `OCS_GROUP` | `ocp-admins` | Klasörleri paylaşan grup |
 | `OCS_PATH_TOOLS` | `1` | Cluster'a geçince `<klasör>/bin`'i PATH'in başına koy |

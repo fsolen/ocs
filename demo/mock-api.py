@@ -57,5 +57,9 @@ class Handler(BaseHTTPRequestHandler):
 
 
 if __name__ == '__main__':
+    import threading
     # Bound to 127.0.0.1 only: hosts mapped to 127.0.0.2 look "down".
+    # 6443 = API, 443 = OAuth (oauth-openshift.apps.<cluster>.demo/healthz)
+    oauth = ThreadingHTTPServer(('127.0.0.1', 443), Handler)
+    threading.Thread(target=oauth.serve_forever, daemon=True).start()
     ThreadingHTTPServer(('127.0.0.1', 6443), Handler).serve_forever()

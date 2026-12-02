@@ -29,7 +29,7 @@ while (($#)); do
     shift
 done
 
-if [[ -t 1 ]]; then G=$'\e[32m' Y=$'\e[33m' R=$'\e[31m' D=$'\e[2m' B=$'\e[1m' Z=$'\e[0m'; else G='' Y='' R='' D='' B='' Z=''; fi
+if [[ -t 1 ]]; then G=$'\e[32m' Y=$'\e[94m' R=$'\e[31m' D=$'\e[2m' B=$'\e[1m' Z=$'\e[0m'; else G='' Y='' R='' D='' B='' Z=''; fi
 ok()   { printf '%s✓%s %s\n' "$G" "$Z" "$*"; }
 fix()  { printf '%s↻%s %s\n' "$Y" "$Z" "$*"; }
 warn() { printf '%s!%s %s\n' "$Y" "$Z" "$*" >&2; }

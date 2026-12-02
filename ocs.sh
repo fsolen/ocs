@@ -1,5 +1,5 @@
 #!/usr/bin/env bash
-# shellcheck disable=SC2030,SC2031,SC2012,SC2029,SC2015,SC2001
+# shellcheck disable=SC2030,SC2031,SC2012,SC2029,SC2015,SC2001,SC2016
 #
 # ocs - OpenShift Cluster Switcher
 #
@@ -43,6 +43,9 @@ _OCS_SELF_MTIME=$(_ocs_mtime "$_OCS_SELF")
 : "${OCS_LOGIN_USER:=}"      # default answer for the `ocs login` username prompt
 : "${OCS_LOGOUT_ON_EXIT:=1}" # revoke this session's login tokens on the server when the session ends
 : "${OCS_PROMPT_USER:=1}"    # show the authenticated user in the prompt badge
+: "${OCS_HISTORY:=1}"        # log ocs commands, and all commands while a cluster is selected
+: "${OCS_HISTORY_SYSLOG:=1}" # also send history lines to syslog (logger -t ocs-history)
+: "${OCS_HISTORY_MAX_MB:=20}" # history.log is rotated to history.log.1 above this size
 : "${OCS_ROOT:=/opt/openshift}"   # cluster folders: <root>/<cluster>/{install,auth,ssh,manifests,...}
 : "${OCS_GROUP:=ocp-admins}"      # group sharing the cluster folders
 : "${OCS_PATH_TOOLS:=1}"          # put <cluster>/bin (oc/openshift-install of its version) first in PATH
@@ -56,7 +59,7 @@ _OCS_SELF_MTIME=$(_ocs_mtime "$_OCS_SELF")
 _ocs_colors() {
     if [[ -t 2 && -z ${NO_COLOR:-} && ${TERM:-dumb} != dumb ]]; then
         _oc_0=$'\e[0m' _oc_b=$'\e[1m' _oc_d=$'\e[2m' _oc_r=$'\e[31m' _oc_g=$'\e[32m'
-        _oc_y=$'\e[33m' _oc_c=$'\e[36m' _oc_m=$'\e[35m'
+        _oc_y=$'\e[94m' _oc_c=$'\e[36m' _oc_m=$'\e[35m'   # _oc_y: highlight (bright blue, no yellow)
     else
         _oc_0='' _oc_b='' _oc_d='' _oc_r='' _oc_g='' _oc_y='' _oc_c='' _oc_m=''
     fi
@@ -109,7 +112,7 @@ _ocs_is_prod() {
 _ocs_env_style() {
     case ${1,,} in
         prod* | prd* | live) REPLY=$'\e[1;97;41m' ;;
-        stag* | stg* | preprod* | uat*)   REPLY=$'\e[1;30;43m' ;;
+        stag* | stg* | preprod* | uat*)   REPLY=$'\e[1;97;48;5;30m' ;;
         test* | tst* | qa*)               REPLY=$'\e[1;30;42m' ;;
         dev*)                             REPLY=$'\e[1;30;46m' ;;
         lab* | poc* | sandbox* | hub*)    REPLY=$'\e[1;97;44m' ;;
@@ -135,19 +138,20 @@ _ocs_badge() { # env [width]
 #               or empty / "login" => no static credentials, `ocs login` (per terminal session)
 
 _ocs_load() {
-    local quiet=${1:-} f line name env api kc desc i idx dir
-    _OCS_N=() _OCS_E=() _OCS_A=() _OCS_K=() _OCS_D=() _OCS_R=()
+    local quiet=${1:-} f line name env api kc desc oauth i idx dir
+    _OCS_N=() _OCS_E=() _OCS_A=() _OCS_K=() _OCS_D=() _OCS_R=() _OCS_O=()
     for f in "$OCS_SYSTEM_CONFIG" "$OCS_USER_CONFIG"; do
         [[ -r $f ]] || continue
         while IFS= read -r line || [[ -n $line ]]; do
             _ocs_trim "$line"; line=$REPLY
             [[ -z $line || $line == \#* ]] && continue
-            IFS='|' read -r name env api kc desc <<<"$line"
+            IFS='|' read -r name env api kc desc oauth <<<"$line"
             _ocs_trim "$name"; name=$REPLY
             _ocs_trim "$env";  env=${REPLY:-other}
             _ocs_trim "$api";  api=${REPLY%/}
             _ocs_trim "$kc";   kc=$REPLY
             _ocs_trim "$desc"; desc=$REPLY
+            _ocs_trim "${oauth:-}"; oauth=${REPLY%/}
             if [[ ! $name =~ ^[A-Za-z0-9._-]+$ || -z $api ]]; then
                 if [[ -z $quiet && $_OCS_WARNED != *"|$f:$line|"* ]]; then
                     _ocs_warn "${f}: invalid line skipped: $line"
@@ -169,7 +173,7 @@ _ocs_load() {
             for i in "${!_OCS_N[@]}"; do
                 [[ ${_OCS_N[i]} == "$name" ]] && { idx=$i; break; }
             done
-            _OCS_N[idx]=$name _OCS_E[idx]=$env _OCS_A[idx]=$api _OCS_K[idx]=$kc _OCS_D[idx]=$desc _OCS_R[idx]=$dir
+            _OCS_N[idx]=$name _OCS_E[idx]=$env _OCS_A[idx]=$api _OCS_K[idx]=$kc _OCS_D[idx]=$desc _OCS_R[idx]=$dir _OCS_O[idx]=$oauth
         done <"$f"
     done
     if ((${#_OCS_N[@]} == 0)) && [[ -z $quiet ]]; then
@@ -223,12 +227,12 @@ _ocs_src_kc() {
 # exact/prefix/substring match on the cluster name; picker (pre-filtered) when ambiguous
 # Keep only clusters whose name matches REGEX (case-insensitive, like `grep -iE`).
 _ocs_filter() { # regex
-    local re=${1,,} i fn=() fe=() fa=() fk=() fd=() fr=()
+    local re=${1,,} i fn=() fe=() fa=() fk=() fd=() fr=() fo=()
     for i in "${!_OCS_N[@]}"; do
         [[ ${_OCS_N[i],,} =~ $re ]] || continue
-        fn+=("${_OCS_N[i]}") fe+=("${_OCS_E[i]}") fa+=("${_OCS_A[i]}") fk+=("${_OCS_K[i]}") fd+=("${_OCS_D[i]}") fr+=("${_OCS_R[i]}")
+        fn+=("${_OCS_N[i]}") fe+=("${_OCS_E[i]}") fa+=("${_OCS_A[i]}") fk+=("${_OCS_K[i]}") fd+=("${_OCS_D[i]}") fr+=("${_OCS_R[i]}") fo+=("${_OCS_O[i]}")
     done
-    _OCS_N=("${fn[@]}") _OCS_E=("${fe[@]}") _OCS_A=("${fa[@]}") _OCS_K=("${fk[@]}") _OCS_D=("${fd[@]}") _OCS_R=("${fr[@]}")
+    _OCS_N=("${fn[@]}") _OCS_E=("${fe[@]}") _OCS_A=("${fa[@]}") _OCS_K=("${fk[@]}") _OCS_D=("${fd[@]}") _OCS_R=("${fr[@]}") _OCS_O=("${fo[@]}")
     ((${#_OCS_N[@]})) || { _ocs_err "no cluster name matches '$1'"; return 1; }
 }
 
@@ -489,6 +493,7 @@ _ocs_use() { # index [noconfirm]
     _ocs_summary "$i"
 
     if [[ -n ${_OCS_EXEC:-} ]]; then
+        _ocs_hist_exec 0
         _ocs_info "subshell bound to $name (type 'exit' to leave)"
         # Always a bash subshell with ocs loaded, even if the login shell is sh or ~/.bashrc lacks ocs.
         local rc
@@ -579,6 +584,13 @@ _ocs_login() { # [cluster]
         return 1
     fi
     command -v oc >/dev/null 2>&1 || { _ocs_err "oc not found in PATH"; return 1; }
+    _ocs_oauth_url "$i"
+    if [[ -n $REPLY ]] && command -v curl >/dev/null 2>&1 &&
+        [[ $(curl -sk -m "$OCS_TIMEOUT" -o /dev/null -w '%{http_code}' "$REPLY/healthz" 2>/dev/null) == 000 ]]; then
+        _ocs_warn "OAuth endpoint $REPLY (443) is not reachable: the login will most likely fail"
+        _ocs_ask "  Try anyway? [y/N] "
+        [[ ${REPLY,,} == y* ]] || { _ocs_info "cancelled"; return 1; }
+    fi
 
     local -a args=(--server="$api")
     [[ $OCS_LOGIN_INSECURE == 1 ]] && args+=(--insecure-skip-tls-verify=true)
@@ -726,8 +738,32 @@ _ocs_current() {
 }
 
 # Parallel health/identity probe of all clusters -> _OCS_ST[i] (formatted status columns)
+# OAuth endpoint used by `oc login`: 6th config column, else derived from api.<cluster>.<domain>
+_ocs_oauth_url() { # index -> REPLY ('' if it cannot be derived)
+    local a=${_OCS_A[$1]} h
+    REPLY=${_OCS_O[$1]:-}
+    [[ -n $REPLY ]] && { [[ $REPLY == *://* ]] || REPLY="https://$REPLY"; return 0; }
+    h=${a#*://}; h=${h%%[:/]*}
+    [[ $h == api.* ]] || return 0
+    REPLY="https://oauth-openshift.apps.${h#api.}"
+    # plain-http API (demo only): same scheme on port 443
+    [[ $a == http://* ]] && REPLY="http://oauth-openshift.apps.${h#api.}:443"
+    return 0
+}
+
+# status cell: "<symbol> <word>" padded to width (symbols are multi-byte, printf pads bytes)
+_ocs_cell() { # http-code width
+    local w=$(($2 - 2))
+    case $1 in
+        200) REPLY="${_oc_g}✓ $(printf '%-*s' "$w" ready)${_oc_0}" ;;
+        000) REPLY="${_oc_r}✗ $(printf '%-*s' "$w" down)${_oc_0}" ;;
+        '')  REPLY="${_oc_d}$(printf '%-*s' "$2" -)${_oc_0}" ;;
+        *)   REPLY="${_oc_y}! $(printf '%-*s' "$w" "$1")${_oc_0}" ;;
+    esac
+}
+
 _ocs_probe() { # timeout
-    local t=$1 i tmp code who ver src api_s auth_s oldint intr=0 rc
+    local t=$1 i tmp code ocode who ver src api_s oauth_s auth_s oldint intr=0 rc
     _OCS_ST=()
     command -v curl >/dev/null 2>&1 || return 1
     tmp=$(mktemp -d) || return 1
@@ -736,6 +772,11 @@ _ocs_probe() { # timeout
     (
         for i in "${!_OCS_N[@]}"; do
             (
+                ocode=''
+                _ocs_oauth_url "$i"
+                if [[ -n $REPLY ]]; then
+                    curl -sk -m "$t" -o /dev/null -w '%{http_code}' "$REPLY/healthz" >"$tmp/$i.oauth" 2>/dev/null &
+                fi
                 code=$(curl -sk -m "$t" -o /dev/null -w '%{http_code}' "${_OCS_A[i]}/readyz" 2>/dev/null)
                 code=${code:-000} who='' ver=''
                 _ocs_src_kc "$i"
@@ -746,7 +787,9 @@ _ocs_probe() { # timeout
                     [[ -n $who ]] && ver=$(oc get clusterversion version --request-timeout="${t}s" \
                         -o 'jsonpath={.status.desired.version}' 2>/dev/null)
                 fi
-                printf '%s\n%s\n%s\n%s\n' "$code" "$who" "$ver" "$src" >"$tmp/$i"
+                wait
+                [[ -f $tmp/$i.oauth ]] && { ocode=$(<"$tmp/$i.oauth"); ocode=${ocode:-000}; }
+                printf '%s\n%s\n%s\n%s\n%s\n' "$code" "$who" "$ver" "$src" "$ocode" >"$tmp/$i"
             ) &
         done
         wait
@@ -761,13 +804,9 @@ _ocs_probe() { # timeout
         return 130
     fi
     for i in "${!_OCS_N[@]}"; do
-        { read -r code; read -r who; read -r ver; read -r src; } <"$tmp/$i" 2>/dev/null
-        # text padded separately: printf widths count bytes, and the symbols are multi-byte
-        case $code in
-            200) api_s="${_oc_g}✓ $(printf '%-5s' ready)${_oc_0}" ;;
-            000) api_s="${_oc_r}✗ $(printf '%-5s' down)${_oc_0}" ;;
-            *)   api_s="${_oc_y}! $(printf '%-5s' "$code")${_oc_0}" ;;
-        esac
+        { read -r code; read -r who; read -r ver; read -r src; read -r ocode; } <"$tmp/$i" 2>/dev/null
+        _ocs_cell "$code" 9; api_s=$REPLY
+        _ocs_cell "$ocode" 9; oauth_s=$REPLY
         if [[ -n $who ]]; then
             printf -v auth_s '%s%-22.22s%s' "$_oc_g" "$who" "$_oc_0"
         elif [[ $src == none ]]; then
@@ -775,7 +814,7 @@ _ocs_probe() { # timeout
         else
             printf -v auth_s '%s%-22s%s' "$_oc_d" "-" "$_oc_0"
         fi
-        _OCS_ST[i]="$api_s  $auth_s  ${_oc_m}$(printf '%-8s' "${ver:--}")${_oc_0}"
+        _OCS_ST[i]="$api_s  $oauth_s  $auth_s  ${_oc_m}$(printf '%-8s' "${ver:--}")${_oc_0}"
     done
     rm -rf -- "$tmp"
 }
@@ -788,6 +827,9 @@ _ocs_status() {
     _ocs_info "checking ${#_OCS_N[@]} clusters (timeout ${OCS_TIMEOUT}s)…"
     _ocs_probe "$OCS_TIMEOUT"
     _ocs_widths
+    # header aligned with _ocs_line: mark(2) badge(EW+2) ' ' name '  ' host '  ' cells
+    printf '%s  %-*s %-*s  %-*s  %-9s  %-9s  %-22s  %-8s  %s%s\n' "$_oc_d" $((_OCS_EW + 2)) ENV "$_OCS_NW" NAME \
+        "$_OCS_HW" "API HOST" API:6443 OAUTH:443 USER VERSION DESCRIPTION "$_oc_0"
     for i in "${!_OCS_N[@]}"; do
         _ocs_line "$i" "${_OCS_ST[i]}"
         printf '%s\n' "$REPLY"
@@ -1792,6 +1834,8 @@ _ocs_template() {
 #               or "login" => no static credentials: switching or `ocs login` asks
 #               username + password; the login lives only in the current terminal session
 #   description free text
+#   oauth       optional 6th column: OAuth URL checked on 443 by `ocs status` / `ocs login`
+#               (default: https://oauth-openshift.apps.<cluster>.<domain>, derived from api)
 #
 # /etc/ocs/clusters.conf is loaded first, ~/.config/ocs/clusters.conf overrides by name.
 
@@ -1821,7 +1865,7 @@ ${b}${c}⎈ ocs${z} ${d}v$OCS_VERSION — OpenShift Cluster Switcher${z}
   ${b}ocs -${z}                     back to previous cluster
   ${b}ocs select${z} <name>         same, for names clashing with subcommands (alias: use)
   ${b}ocs ls${z} [-m regex]         list clusters and credential state
-  ${b}ocs status${z} [-m regex]     API health, identity and version of all clusters (parallel)
+  ${b}ocs status${z} [-m regex]     API (6443), OAuth (443), identity and version of all clusters (parallel)
   ${b}ocs current${z}               show active cluster, user, namespace
   ${b}ocs ns${z} [namespace]        switch namespace (picker if omitted)
   ${b}ocs login${z} [name]          login to a "login" cluster (asks username/password), this session only
@@ -1851,6 +1895,8 @@ ${b}${c}⎈ ocs${z} ${d}v$OCS_VERSION — OpenShift Cluster Switcher${z}
   ${b}ocs fix-perms${z} [name|--all]  group-share a folder ($OCS_GROUP)
   ${b}sudo ocs root-setup${z} [user]  create/repair $OCS_ROOT (group, git); adds [user] to $OCS_GROUP
   ${b}ocs join${z}                  add yourself to $OCS_GROUP (sudo) and activate it in this shell
+  ${b}ocs history${z} [-n N] [-c cluster] [-g text]
+                            command log (ocs + all commands while a cluster is selected)
   ${b}ocs version${z}               installed version and the file this shell has loaded
   ${b}ocs reload${z}                reload ocs in this shell (automatic after an update)
   ${b}ocs help${z}                  this help
@@ -1913,6 +1959,7 @@ ocs() {
         help | -h | --help) _ocs_help ;;
         version | -v | --version) echo "ocs $OCS_VERSION ($_OCS_SELF)" ;;
         reload) _ocs_reload ;;
+        history | hist) _ocs_history "$@" ;;
         cd) _ocs_cd "$@" ;;
         dir) _ocs_dir "$@" ;;
         init) _ocs_init "$@" ;;
@@ -1933,27 +1980,140 @@ ocs() {
 
 # ------------------------------------------------------------ shell glue ---
 
+# ------------------------------------------------------------------ history ---
+
+_ocs_hist_write() { # start-epoch duration rc cluster ns command
+    [[ $OCS_HISTORY == 1 ]] || return 0
+    local cmd=${6//$'\n'/ ⏎ } f=$OCS_STATE_DIR/history.log USER=${USER:-$(id -un 2>/dev/null)}
+    cmd=${cmd//$'\t'/ }
+    _ocs_mkdir "$OCS_STATE_DIR" || return 0
+    (umask 077 && printf '%(%F %T %z)T  owner=%s  user=%s  session=%s  cluster=%s  ns=%s  rc=%s  %ss  %s\n' "$1" \
+        "${_OCS_OWNER:-?}" "${USER:-?}" "${OCS_SESSION:-?}" "${4:--}" "${5:--}" "$3" "$2" "$cmd" >>"$f") 2>/dev/null
+    if [[ $OCS_HISTORY_SYSLOG == 1 ]] && command -v logger >/dev/null 2>&1; then
+        logger -t ocs-history -- "owner=${_OCS_OWNER:-?} user=${USER:-?} from=${SSH_CLIENT%% *} session=${OCS_SESSION:-?} cluster=${4:--} ns=${5:--} rc=$3 dur=${2}s cmd=$cmd" 2>/dev/null
+    fi
+    return 0
+}
+
+# exec mode (`ocs` run as a script): one line per invocation
+_ocs_hist_exec() { # rc
+    [[ -n ${_OCS_EXEC_CMD:-} ]] || return 0
+    local now
+    printf -v now '%(%s)T' -1
+    _ocs_hist_write "$((now - (SECONDS - _OCS_EXEC_T0)))" "$((SECONDS - _OCS_EXEC_T0))" "$1" "${OCS_CLUSTER:--}" "${_OCS_NS:--}" "$_OCS_EXEC_CMD"
+    _OCS_EXEC_CMD=''
+}
+
+_ocs_hist_rotate() {
+    local f=$OCS_STATE_DIR/history.log sz
+    [[ -f $f ]] || return 0
+    sz=$(stat -c %s -- "$f" 2>/dev/null || stat -f %z -- "$f" 2>/dev/null) || return 0
+    ((sz > OCS_HISTORY_MAX_MB * 1048576)) && mv -f -- "$f" "$f.1" 2>/dev/null
+    return 0
+}
+
+_ocs_history() { # [-n N] [-c cluster] [-g text] [--raw]
+    local cnt=50 cl='' g='' raw=0 f=$OCS_STATE_DIR/history.log line ts rest c rc dur cmd re
+    while (($#)); do
+        case $1 in
+            -n) cnt=$2; shift ;;
+            -c) cl=$2; shift ;;
+            -g) g=$2; shift ;;
+            --raw) raw=1 ;;
+            -[0-9]*) cnt=${1#-} ;;
+            *) _ocs_err "usage: ocs history [-n N] [-c cluster] [-g text] [--raw]"; return 2 ;;
+        esac
+        shift
+    done
+    [[ $cnt =~ ^[0-9]+$ ]] || { _ocs_err "-n needs a number"; return 2; }
+    [[ -r $f ]] || { _ocs_info "no history yet ($f)"; return 0; }
+    re='^([0-9-]+ [0-9:]+) [+-][0-9]+  (owner=[^ ]+)  user=[^ ]+  session=[^ ]+  cluster=([^ ]+)  ns=([^ ]+)  rc=([^ ]+)  ([0-9-]+)s  (.*)$'
+    {
+        [[ -r $f.1 ]] && cat -- "$f.1"
+        cat -- "$f"
+    } | { if [[ -n $cl ]]; then grep -F -- "cluster=$cl"; else cat; fi; } |
+        { if [[ -n $g ]]; then grep -iF -- "$g"; else cat; fi; } | tail -n "$cnt" |
+        while IFS= read -r line; do
+            if ((raw)) || [[ ! $line =~ $re ]]; then printf '%s\n' "$line"; continue; fi
+            ts=${BASH_REMATCH[1]} rest=${BASH_REMATCH[2]#owner=} c=${BASH_REMATCH[3]}
+            rc=${BASH_REMATCH[5]} dur=${BASH_REMATCH[6]} cmd=${BASH_REMATCH[7]}
+            if [[ $rc == 0 ]]; then rc="${_oc_g}✓${_oc_0}"; else rc="${_oc_r}✗ $rc${_oc_0}"; fi
+            # pad by characters (printf counts bytes, "→" is multi-byte)
+            c="$c:${BASH_REMATCH[4]}"
+            c="$c$(printf '%*s' $((26 - ${#c} > 0 ? 26 - ${#c} : 0)) '')"
+            printf '%s%s%s  %-14.14s  %s%s%s %-6s %s%4ss%s  %s%s%s\n' "$_oc_d" "$ts" "$_oc_0" "$rest" \
+                "$_oc_c" "$c" "$_oc_0" "$rc" "$_oc_d" "$dur" "$_oc_0" "$_oc_b" "$cmd" "$_oc_0"
+        done
+}
+
+# ------------------------------------------------------------------ prompt ---
+#
+#  okdtbox01  Fatih.Solen:default  ~/dir  2026-12-02 11:17:38
+# ⮑ $
+
 _ocs_prompt_hook() {
-    local rc=$?
+    local rc=$? n cmd now dur cl HISTTIMEFORMAT=
+    # history: the command that just finished (the history number moved)
+    if [[ $OCS_HISTORY == 1 ]]; then
+        n=$HISTCMD
+        if [[ -z ${_OCS_H_LAST:-} ]]; then
+            _OCS_H_LAST=$n
+        elif [[ $n != "$_OCS_H_LAST" ]]; then
+            _OCS_H_LAST=$n
+            # `history 1` (not `fc -ln -1`: in a subshell that returns the entry before)
+            cmd=$(history 1)
+            [[ $cmd =~ ^[[:space:]]*[0-9]+\*?[[:space:]]+ ]] && cmd=${cmd#"${BASH_REMATCH[0]}"}
+            if [[ -n $cmd && ( -n ${_OCS_H_CL:-} || $cmd == ocs || $cmd == "ocs "* ) ]]; then
+                printf -v now '%(%s)T' -1
+                dur=-
+                [[ -n ${_OCS_T0:-} ]] && dur=$((SECONDS - _OCS_T0))
+                cl=${_OCS_H_CL:--}
+                [[ ${OCS_CLUSTER:-} != "${_OCS_H_CL:-}" ]] && cl+="→${OCS_CLUSTER:--}"
+                _ocs_hist_write "$((now - ${dur/-/0}))" "$dur" "$rc" "$cl" "${_OCS_H_NS:--}" "$cmd"
+            fi
+        fi
+        _OCS_T0=''
+    fi
+
+    _OCS_PL1=''
     if [[ -n ${OCS_CLUSTER:-} && -n ${KUBECONFIG:-} ]]; then
         _ocs_ns_refresh
+        local who=''
+        [[ $OCS_PROMPT_USER == 1 && -n ${OCS_WHO:-} ]] && who="$OCS_WHO:"
         if [[ -z ${NO_COLOR:-} ]]; then
-            local who=''
-            [[ $OCS_PROMPT_USER == 1 && -n ${OCS_WHO:-} ]] && who=$'\001\e[0;32m\002'"$OCS_WHO"
             _ocs_env_style "${OCS_ENV:-}"
-            _OCS_PS1=$'\001'"$REPLY"$'\002'" ${OCS_CLUSTER} "$'\001\e[0m\002'"$who"$'\001\e[0;36m\002'":${_OCS_NS}"$'\001\e[0m\002 '
+            _OCS_PL1=$'\001'"$REPLY"$'\002'" ${OCS_CLUSTER} "$'\001\e[0m\002 \001\e[0;32m\002'"$who"$'\001\e[0;36m\002'"${_OCS_NS}"$'\001\e[0m\002  '
         else
-            _OCS_PS1="[${OCS_CLUSTER}${OCS_WHO:+ $OCS_WHO}:${_OCS_NS}] "
+            _OCS_PL1="[${OCS_CLUSTER}] $who${_OCS_NS}  "
         fi
     else
-        _OCS_PS1=''
+        _OCS_NS=''
     fi
+    _OCS_H_CL=${OCS_CLUSTER:-} _OCS_H_NS=${_OCS_NS:-}
     return $rc
+}
+
+_ocs_prompt_install() {
+    local tpl
+    if [[ -z ${NO_COLOR:-} ]]; then
+        tpl='${_OCS_PL1}\[\e[0;34m\]\w\[\e[0m\]  \[\e[2m\]\D{%Y-%m-%d %H:%M:%S}\[\e[0m\]\n\[\e[1;32m\]⮑\[\e[0m\] \$ '
+    else
+        tpl='${_OCS_PL1}\w  \D{%Y-%m-%d %H:%M:%S}\n⮑ \$ '
+    fi
+    if [[ $OCS_PROMPT == 1 ]]; then
+        if [[ $PS1 != *_OCS_PL1* ]]; then
+            # remember the user's prompt (without the badge prefix of older ocs versions)
+            _OCS_PS1_ORIG=${PS1#'${_OCS_PS1}'}
+        fi
+        PS1=$tpl
+    elif [[ $PS1 == *_OCS_PL1* ]]; then
+        PS1=${_OCS_PS1_ORIG:-'\u@\h:\w\$ '}
+    fi
 }
 
 _ocs_complete() {
     local cur=${COMP_WORDS[COMP_CWORD]} prev=${COMP_WORDS[COMP_CWORD - 1]}
-    local cmds='-m select ls status current ns login logout run each shell off edit cd dir init prepare migrate tools ssh apply backup fix-perms reload version help'
+    local cmds='-m select ls status current ns login logout run each shell off edit cd dir init prepare migrate tools ssh apply backup fix-perms history join reload version help'
     _ocs_load quiet 2>/dev/null
     if ((COMP_CWORD == 1)); then
         mapfile -t COMPREPLY < <(compgen -W "$cmds ${_OCS_N[*]}" -- "$cur")
@@ -2007,9 +2167,12 @@ _ocs_cleanup_self() { _ocs_drop_dir "$OCS_RUNTIME_DIR/${BASHPID:-$$}"; }
 
 if [[ ${BASH_SOURCE[0]} == "$0" ]]; then
     _ocs_session
-    _OCS_EXEC=1
+    _ocs_owner
+    _OCS_EXEC=1 _OCS_EXEC_T0=$SECONDS _OCS_EXEC_CMD="ocs $*"
     ocs "$@"
-    exit $?
+    _rc=$?
+    _ocs_hist_exec "$_rc"
+    exit $_rc
 fi
 
 _ocs_colors
@@ -2021,15 +2184,17 @@ _ocs_cleanup_stale
 if [[ $- == *i* ]]; then
     [[ -z $(trap -p EXIT) ]] && trap '_ocs_cleanup_self' EXIT
 
-    if [[ $OCS_PROMPT == 1 && $PS1 != *_OCS_PS1* ]]; then
-        if [[ $(declare -p PROMPT_COMMAND 2>/dev/null) == 'declare -a'* ]]; then
-            PROMPT_COMMAND=(_ocs_prompt_hook "${PROMPT_COMMAND[@]}")
-        else
-            # shellcheck disable=SC2128,SC2178
-            PROMPT_COMMAND="_ocs_prompt_hook${PROMPT_COMMAND:+;$PROMPT_COMMAND}"
-        fi
-        PS1='${_OCS_PS1}'"$PS1"
+    # the hook drives both the prompt and the command history log
+    if [[ $(declare -p PROMPT_COMMAND 2>/dev/null) == 'declare -a'* ]]; then
+        [[ " ${PROMPT_COMMAND[*]} " == *" _ocs_prompt_hook "* ]] || PROMPT_COMMAND=(_ocs_prompt_hook "${PROMPT_COMMAND[@]}")
+    else
+        # shellcheck disable=SC2128,SC2178
+        [[ ${PROMPT_COMMAND:-} == *_ocs_prompt_hook* ]] || PROMPT_COMMAND="_ocs_prompt_hook${PROMPT_COMMAND:+;$PROMPT_COMMAND}"
     fi
+    # PS0 (bash >= 4.4) is expanded right before a command runs: records its start for the duration
+    [[ ${PS0:-} == *_OCS_T0* ]] || PS0='${_OCS_T0:0:$((_OCS_T0=SECONDS,0))}'"${PS0:-}"
+    _ocs_prompt_install
+    _ocs_hist_rotate
 
     if [[ -n ${OCS_CLUSTER:-} && ${KUBECONFIG:-} == "$OCS_RUNTIME_DIR/"* && ${KUBECONFIG:-} != "$OCS_RUNTIME_DIR/${BASHPID:-$$}/"* ]]; then
         if _ocs_load quiet && _ocs_find "$OCS_CLUSTER" && _ocs_src_kc "$REPLY" && [[ $_OCS_SRC != none ]]; then
