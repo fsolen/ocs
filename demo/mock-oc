@@ -206,7 +206,8 @@ case "${1:-} ${2:-}" in
         else
             [[ -n $u ]] || read -r -p "Username: " u
             [[ -n $p ]] || { read -r -s -p "Password: " p; echo; }
-            [[ -n $u && -n $p ]] || die "Login failed (401 Unauthorized)"
+            [[ -n $u && -n $p && $p != wrong ]] || die "Login failed (401 Unauthorized)
+Verify you have provided the correct credentials."
         fi
         mkdir -p "$(dirname "$kc")"
         printf '# mock kubeconfig\nserver: %s\nuser: %s\nnamespace: default\n' "$srv" "$u" >"$kc"

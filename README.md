@@ -88,6 +88,8 @@ dev-01     | dev   | https://api.dev-01.example.com:6443    | login             
 - **kubeconfig = dosya yolu**: statik kubeconfig (ör. installer'ın `auth/kubeconfig` dosyası). `~` desteklenir.
 - **kubeconfig = `login`**: statik kimlik yoktur. Bu cluster'a geçince doğrudan kullanıcı adı, ardından şifre sorulur.
 - `ocs login` yalnızca `login` tanımlı cluster'larda çalışır; statik kubeconfig'li cluster'lar o dosyayı kullanır.
+- Toplu login'de (`--all`, `-e`, `-m`) kullanıcı adı ve parola bir kez sorulur. Parola `oc login`'e standart girdiden verilir
+  (`ps` çıktısında görünmez, loglanmaz). OAuth (443) erişilemeyen cluster'lar denenmeden atlanır, sonunda özet gösterilir.
 - Arama ve eşleşme yalnızca **cluster adına** göre yapılır; açıklama alanı aranmaz.
 - **6. sütun (isteğe bağlı)**: OAuth adresi. `ocs status` 443 kontrolünü ve `ocs login` öncesi uyarıyı bu adresle yapar.
   Boşsa API adresinden türetilir: `api.<cluster>.<domain>` → `https://oauth-openshift.apps.<cluster>.<domain>`.
@@ -110,6 +112,8 @@ ocs current              # aktif cluster, kullanıcı, namespace, KUBECONFIG
 ocs select stage         # geçişin uzun hâli (alias: use)
 ocs login dev-01         # kullanıcı adı ve şifre sorar (sertifika sorusu yok); sadece bu terminal
 ocs login                # aktif cluster'a (yoksa seçiciden seçilene) login
+ocs login --all          # tüm login tipindeki cluster'lara tek kullanıcı adı/parola ile login
+ocs login -e dev         # sadece dev ortamındakiler      ocs login -m '^(dev|test)'   # adı regex ile eşleşenler
 ocs logout dev-01        # token'ı sunucuda iptal eder ve siler (ocs logout -a: bu oturumdaki tüm login'ler)
 ocs run prod-ist -- oc get nodes            # geçiş yapmadan tek komut çalıştır
 ocs each -e prod -- oc get clusterversion   # birden fazla cluster'da komut çalıştır (-m regex, -y)

@@ -570,57 +570,159 @@ _ocs_off() {
 
 # ------------------------------------------------------------------ login ---
 
-_ocs_login() { # [cluster]
-    local i name api dest tmp who
-    (($# <= 1)) && [[ ${1:-} != -* ]] || { _ocs_err "usage: ocs login [cluster]"; return 2; }
+# oc login into one cluster; the token goes to this session's credential store -> _OCS_LOGIN_OUT (last message)
+_ocs_login_do() { # index user [password]   (no password: oc asks on the terminal)
+    local i=$1 user=$2 pw=${3-} name=${_OCS_N[$1]} api=${_OCS_A[$1]} dest tmp rc
+    local -a args=(--server="$api" -u "$user")
+    [[ $OCS_LOGIN_INSECURE == 1 ]] && args+=(--insecure-skip-tls-verify=true)
+    _ocs_creds_kc "$name"; dest=$REPLY
+    tmp="${dest%/*}/.$name.$$.tmp"
+    _ocs_mkdir "${dest%/*}" || return 1
+    rm -f -- "$tmp"
+    _OCS_LOGIN_OUT=''
+    if [[ -n ${3+x} ]]; then
+        # password on stdin (printf is a builtin: never visible in ps)
+        # shellcheck disable=SC2086
+        _OCS_LOGIN_OUT=$( (umask 077 && printf '%s\n' "$pw" | KUBECONFIG=$tmp oc login "${args[@]}" $OCS_LOGIN_ARGS) 2>&1)
+        rc=$?
+        _OCS_LOGIN_OUT=$(printf '%s\n' "$_OCS_LOGIN_OUT" | grep -v '^[[:space:]]*$' | grep -iE 'error|fail|unauthor|denied|refused|timeout' | tail -1)
+    else
+        # shellcheck disable=SC2086
+        (
+            umask 077
+            { : </dev/tty; } 2>/dev/null && exec </dev/tty
+            KUBECONFIG=$tmp oc login "${args[@]}" $OCS_LOGIN_ARGS
+        )
+        rc=$?
+    fi
+    if ((rc)) || [[ ! -s $tmp ]]; then
+        rm -f -- "$tmp"
+        return 1
+    fi
+    mv -f -- "$tmp" "$dest" || return 1
+    _OCS_LOGIN_WHO=$(KUBECONFIG=$dest oc whoami --request-timeout="${OCS_TIMEOUT}s" 2>/dev/null)
+    _ocs_audit login "$name" "as=${_OCS_LOGIN_WHO:-?}"
+    return 0
+}
+
+_ocs_oauth_down() { # index  -> 0 when the OAuth endpoint (443) does not answer at all
+    _ocs_oauth_url "$1"
+    [[ -n $REPLY ]] && command -v curl >/dev/null 2>&1 &&
+        [[ $(curl -sk -m "$OCS_TIMEOUT" -o /dev/null -w '%{http_code}' "$REPLY/healthz" 2>/dev/null) == 000 ]]
+}
+
+_ocs_login_usage() {
+    cat <<'EOF'
+usage: ocs login [cluster]                 login to one "login" cluster (default: current / picker)
+       ocs login --all | -e env | -m regex same username + password for every matching "login" cluster
+  -a, --all     all login-mode clusters
+  -e env        only this environment (prefix, e.g. prod, stage)
+  -m regex      only cluster names matching regex (like grep -iE)
+Logins are kept for this terminal session only (ocs logout / ocs logout -a).
+EOF
+}
+
+_ocs_login() { # [cluster] | [--all] [-e env] [-m regex]
+    local i name q='' all=0 envf='' pat=''
+    while (($#)); do
+        case $1 in
+            -a | --all) all=1 ;;
+            -e | --env) envf=${2:-}; [[ -n $envf ]] || { _ocs_err "-e needs an environment"; return 2; }; shift ;;
+            -m | --match) pat=${2:-}; [[ -n $pat ]] || { _ocs_err "-m needs a pattern"; return 2; }; shift ;;
+            -h | --help) _ocs_login_usage; return 0 ;;
+            -*) _ocs_login_usage >&2; return 2 ;;
+            *) [[ -z $q ]] || { _ocs_login_usage >&2; return 2; }; q=$1 ;;
+        esac
+        shift
+    done
     _ocs_load || return 1
-    if [[ -n ${1:-} ]]; then
-        _ocs_resolve "$1" || return 1
+    command -v oc >/dev/null 2>&1 || { _ocs_err "oc not found in PATH"; return 1; }
+    if ((all)) || [[ -n $envf || -n $pat ]]; then
+        [[ -z $q ]] || { _ocs_err "give either a cluster name or --all / -e / -m"; return 2; }
+        _ocs_login_many "$envf" "$pat"
+        return
+    fi
+
+    if [[ -n $q ]]; then
+        _ocs_resolve "$q" || return 1
     elif [[ -n ${OCS_CLUSTER:-} ]] && _ocs_find "$OCS_CLUSTER"; then
         :
     else
         _ocs_pick_cluster "" || return 1
     fi
-    i=$REPLY name=${_OCS_N[$REPLY]} api=${_OCS_A[$REPLY]}
+    i=$REPLY name=${_OCS_N[$REPLY]}
     if [[ -n ${_OCS_K[i]} ]]; then
         _ocs_err "$name uses a static kubeconfig (${_OCS_K[i]}); set its kubeconfig column to 'login' to use ocs login"
         return 1
     fi
-    command -v oc >/dev/null 2>&1 || { _ocs_err "oc not found in PATH"; return 1; }
-    _ocs_oauth_url "$i"
-    if [[ -n $REPLY ]] && command -v curl >/dev/null 2>&1 &&
-        [[ $(curl -sk -m "$OCS_TIMEOUT" -o /dev/null -w '%{http_code}' "$REPLY/healthz" 2>/dev/null) == 000 ]]; then
+    if _ocs_oauth_down "$i"; then
         _ocs_warn "OAuth endpoint $REPLY (443) is not reachable: the login will most likely fail"
         _ocs_ask "  Try anyway? [y/N] "
         [[ ${REPLY,,} == y* ]] || { _ocs_info "cancelled"; return 1; }
     fi
-
-    local -a args=(--server="$api")
-    [[ $OCS_LOGIN_INSECURE == 1 ]] && args+=(--insecure-skip-tls-verify=true)
     _ocs_ask "  Username for $name${OCS_LOGIN_USER:+ [$OCS_LOGIN_USER]}: "
     REPLY=${REPLY:-$OCS_LOGIN_USER}
     [[ -n $REPLY ]] || { _ocs_info "cancelled"; return 1; }
-    args+=(-u "$REPLY")
+    _ocs_info "oc login → ${_OCS_A[i]}  (only for this terminal session)"
+    _ocs_login_do "$i" "$REPLY" || { _ocs_err "login failed"; return 1; }
+    _ocs_use "$i" noconfirm
+}
 
-    _ocs_creds_kc "$name"; dest=$REPLY
-    tmp="${dest%/*}/.$name.$$.tmp"
-    _ocs_mkdir "${dest%/*}" || return 1
-    rm -f -- "$tmp"
-    _ocs_info "oc login → $api  (only for this terminal session)"
-    # shellcheck disable=SC2086
-    if ! (
-        umask 077
-        { : </dev/tty; } 2>/dev/null && exec </dev/tty
-        KUBECONFIG=$tmp oc login "${args[@]}" $OCS_LOGIN_ARGS
-    ); then
-        rm -f -- "$tmp"
-        _ocs_err "login failed"
+# one username + password for many login-mode clusters (filters like `ocs each`)
+_ocs_login_many() { # env-prefix regex
+    local envf=$1 pat=$2 i u pw ok=0 sel=() fails=() skipped=() reason
+    if [[ -n $pat ]]; then _ocs_filter "$pat" || return 1; fi
+    for i in "${!_OCS_N[@]}"; do
+        [[ -z $envf || ${_OCS_E[i],,} == "${envf,,}"* ]] || continue
+        [[ -z ${_OCS_K[i]} ]] || { skipped+=("${_OCS_N[i]}"); continue; }
+        sel+=("$i")
+    done
+    if ((${#sel[@]} == 0)); then
+        _ocs_err "no login-mode cluster matches${envf:+ env=$envf}${pat:+ -m $pat}${skipped:+ (static kubeconfig: ${skipped[*]})}"
         return 1
     fi
-    mv -f -- "$tmp" "$dest" || return 1
-    who=$(KUBECONFIG=$dest oc whoami --request-timeout="${OCS_TIMEOUT}s" 2>/dev/null)
-    _ocs_audit login "$name" "as=${who:-?}"
-    _ocs_use "$i" noconfirm
+    _ocs_widths
+    printf '%s⎈ login%s to %s cluster(s):\n' "$_oc_c" "$_oc_0" "${#sel[@]}" >&2
+    for i in "${sel[@]}"; do
+        _ocs_badge "${_OCS_E[i]}" "$_OCS_EW"
+        printf '   %s %s%s%s\n' "$REPLY" "$_oc_b" "${_OCS_N[i]}" "$_oc_0" >&2
+    done
+    ((${#skipped[@]})) && printf '   %sskipped (static kubeconfig): %s%s\n' "$_oc_d" "${skipped[*]}" "$_oc_0" >&2
+
+    _ocs_ask "  Username${OCS_LOGIN_USER:+ [$OCS_LOGIN_USER]}: "
+    u=${REPLY:-$OCS_LOGIN_USER}
+    [[ -n $u ]] || { _ocs_info "cancelled"; return 1; }
+    if { : </dev/tty; } 2>/dev/null; then
+        IFS= read -r -s -p "  Password: " pw </dev/tty; printf '\n' >&2
+    else
+        IFS= read -r -s pw
+    fi
+    [[ -n $pw ]] || { _ocs_info "cancelled"; return 1; }
+
+    for i in "${sel[@]}"; do
+        _ocs_badge "${_OCS_E[i]}" "$_OCS_EW"
+        printf '   %s %s%-*s%s ' "$REPLY" "$_oc_b" "$_OCS_NW" "${_OCS_N[i]}" "$_oc_0" >&2
+        if _ocs_oauth_down "$i"; then
+            printf '%s✗ OAuth (443) unreachable%s\n' "$_oc_r" "$_oc_0" >&2
+            fails+=("${_OCS_N[i]}"); continue
+        fi
+        if _ocs_login_do "$i" "$u" "$pw"; then
+            printf '%s✓ %s%s\n' "$_oc_g" "${_OCS_LOGIN_WHO:-$u}" "$_oc_0" >&2
+            ((ok++))
+            # the current cluster: switch this shell over to the new login
+            [[ ${_OCS_N[i]} == "${OCS_CLUSTER:-}" ]] && OCS_VERIFY=0 _ocs_use "$i" noconfirm >/dev/null 2>&1
+        else
+            reason=${_OCS_LOGIN_OUT#error: }
+            printf '%s✗ %s%s\n' "$_oc_r" "${reason:-login failed}" "$_oc_0" >&2
+            fails+=("${_OCS_N[i]}")
+        fi
+    done
+    pw=''
+    if ((${#fails[@]})); then
+        _ocs_err "logged in to $ok/${#sel[@]}; failed: ${fails[*]}"
+        return 1
+    fi
+    _ocs_ok "logged in to $ok cluster(s) for this session (switch: ocs <name>, undo: ocs logout -a)"
 }
 
 _ocs_logout_one() { # index
@@ -1879,6 +1981,8 @@ ${b}${c}⎈ ocs${z} ${d}v$OCS_VERSION — OpenShift Cluster Switcher${z}
   ${b}ocs current${z}               show active cluster, user, namespace
   ${b}ocs ns${z} [namespace]        switch namespace (picker if omitted)
   ${b}ocs login${z} [name]          login to a "login" cluster (asks username/password), this session only
+  ${b}ocs login${z} --all | -e env | -m regex
+                            one username/password for all matching "login" clusters
   ${b}ocs logout${z} [name | -a]    log out (token revoked) of one / all clusters
   ${b}ocs run${z} <name> -- cmd     run one command against a cluster without switching
   ${b}ocs each${z} [-e env] [-m regex] [-y] -- cmd
@@ -1887,7 +1991,7 @@ ${b}${c}⎈ ocs${z} ${d}v$OCS_VERSION — OpenShift Cluster Switcher${z}
   ${b}ocs off${z}                   deselect cluster in this shell
   ${b}ocs edit${z} [-s]             edit user (or -s system) config
 
-  ${b}${c}cluster folders${z} ${d}($OCS_ROOT/<cluster>)${z}
+  ${b}${c}cluster folders commands${z} ${d}($OCS_ROOT/<cluster>)${z}
   ${b}ocs init${z} <name> [--method ipi|upi|assisted|sno] [--version x.y.z] [--env e] [--domain d]
                             folder skeleton, node ssh key, install-config template
   ${b}ocs init${z} <name> --dirs-only folders only (no key / templates); also completes an existing folder
@@ -2204,9 +2308,10 @@ _ocs_complete() {
         mapfile -t COMPREPLY < <(compgen -W "$cmds ${_OCS_N[*]}" -- "$cur")
     elif ((COMP_CWORD == 2)); then
         case $prev in
-            select | sel | use | sw | switch | login | run | exec | sh | shell)
+            select | sel | use | sw | switch | run | exec | sh | shell)
                 mapfile -t COMPREPLY < <(compgen -W "${_OCS_N[*]}" -- "$cur") ;;
             logout) mapfile -t COMPREPLY < <(compgen -W "-a ${_OCS_N[*]}" -- "$cur") ;;
+            login) mapfile -t COMPREPLY < <(compgen -W "--all -e -m ${_OCS_N[*]}" -- "$cur") ;;
             cd | dir | prepare | migrate | fix-perms | init) mapfile -t COMPREPLY < <(compgen -W "${_OCS_N[*]}" -- "$cur") ;;
             backup) mapfile -t COMPREPLY < <(compgen -W 'etcd' -- "$cur") ;;
             ssh) _ocs_has_kctl && mapfile -t COMPREPLY < <(compgen -W "$(_ocs_kctl get nodes -o name --request-timeout=2s 2>/dev/null | sed 's#^node/##')" -- "$cur") ;;
