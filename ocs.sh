@@ -17,7 +17,7 @@ if [ -z "${BASH_VERSION:-}" ] || [ "${BASH_VERSINFO[0]}" -lt 4 ]; then
     return 1 2>/dev/null || exit 1
 fi
 
-OCS_VERSION="0.4.0"
+OCS_VERSION="0.4.5"
 _OCS_WARNED=${_OCS_WARNED:-}
 _OCS_SELF=$(readlink -f -- "${BASH_SOURCE[0]}" 2>/dev/null || printf '%s' "${BASH_SOURCE[0]}")
 _ocs_mtime() { stat -c %Y -- "$1" 2>/dev/null || stat -f %m -- "$1" 2>/dev/null; }
@@ -1947,7 +1947,8 @@ _ocs_migrate() { # cluster src-dir [--ssh-key file] [--version x.y.z] [--apply] 
 # Files written in the last OCS_SYNC_SETTLE seconds are left for the next run.
 # A run that would delete more than OCS_SYNC_MAX_DELETE % of the files is refused (--force).
 
-OCS_SYNC_PROTO=1
+# 2: .git and backup.env are no longer synced (both sides must exclude the same paths)
+OCS_SYNC_PROTO=2
 
 _ocs_sync_log() { # level message
     local f=$OCS_SYNC_DIR/sync.log
@@ -1996,7 +1997,8 @@ _ocs_sync_scan() {
         d=${_ST_DIR[i]}
         [[ -d $d ]] || { printf '#MISSING\t%s\n' "${_ST_ID[i]}"; continue; }
         find "$d" -mindepth 1 \( -name .ocs-sync -o -name '*.swp' -o -name '*~' -o -name '.*.tmp' \
-            -o -name 'index.lock' -o -name "$bad" -o -path "$d/sync.env" -o -path "$d/sync.env.*" \) -prune \
+            -o -name 'index.lock' -o -name "$bad" -o -path "$d/sync.env" -o -path "$d/sync.env.*" \
+            -o -path "${OCS_ROOT%/}/.git" -o -path "${OCS_SYSTEM_CONFIG%/*}/backup.env" \) -prune \
             -o -printf "${_ST_ID[i]}\t%P\t%y\t%s\t%T@\t%m\t%u\t%g\t%l\n" || continue
         printf '#OK\t%s\n' "${_ST_ID[i]}"
     done
@@ -2044,10 +2046,10 @@ _ocs_sync_ops() { # timestamp
         src=$d/$p
         [[ -e $src || -L $src ]] || continue
         case $op in
-            bak) dst=$OCS_SYNC_DIR/conflicts/$ts/$tree/$p ;;
+            bak) dst=$OCS_SYNC_DIR/conflicts/$ts${d}/$p ;;
             del)
                 if [[ -d $src && ! -L $src ]]; then dlist+=("$tree/$p"); continue; fi
-                dst=$OCS_SYNC_DIR/trash/$ts/$tree/$p
+                dst=$OCS_SYNC_DIR/trash/$ts${d}/$p
                 ;;
             *) continue ;;
         esac
@@ -2058,7 +2060,7 @@ _ocs_sync_ops() { # timestamp
         while IFS= read -r p; do
             _ocs_sync_treedir "${p%%/*}" || continue
             # keep the (empty) folder in trash too, so a restore brings the whole structure back
-            rmdir -- "$REPLY/${p#*/}" 2>/dev/null && ((moved++)) && mkdir -p -- "$OCS_SYNC_DIR/trash/$ts/$p"
+            rmdir -- "$REPLY/${p#*/}" 2>/dev/null && ((moved++)) && mkdir -p -- "$OCS_SYNC_DIR/trash/$ts$REPLY/${p#*/}"
         done < <(printf '%s\n' "${dlist[@]}" | sort -r)
     fi
     echo "$moved"
@@ -2189,7 +2191,8 @@ usage: ocs sync [peer] [--dry-run] [--force] [-q]   two-way sync with the peer (
        ocs sync interval <MIN>                      change the timer interval
        ocs sync status                              last run, timer, recent log
        ocs sync conflicts                           conflict / trash copies (kept $OCS_SYNC_KEEP_DAYS days)
-  synced : ${OCS_ROOT%/}  ${OCS_SYSTEM_CONFIG%/*} (except sync.env)
+  synced : ${OCS_ROOT%/}  ${OCS_SYSTEM_CONFIG%/*}
+  not    : ${OCS_ROOT%/}/.git  ${OCS_SYSTEM_CONFIG%/*}/backup.env  ${OCS_SYSTEM_CONFIG%/*}/sync.env (local per bastion)
   state  : $OCS_SYNC_DIR
 EOF
 }
@@ -2345,7 +2348,7 @@ _ocs_sync_run() { # [peer] [--dry-run] [--force] [-q]
             local -a ro=()
             # shellcheck disable=SC2206
             ro=($OCS_SYNC_RSYNC_OPTS --files-from="$tmp/list" -e "$_SSH_STR")
-            [[ $a == *c ]] && ro+=(--backup --backup-dir="$OCS_SYNC_DIR/conflicts/$ts/$tree")
+            [[ $a == *c ]] && ro+=(--backup --backup-dir="$OCS_SYNC_DIR/conflicts/$ts$d")
             if [[ $a == push* ]]; then
                 rsync "${ro[@]}" -- "$d/" "root@$peer:$d/" 2>>"$tmp/rsync.err"
             else
@@ -2545,17 +2548,31 @@ _ocs_sync_status() {
     return 0
 }
 
+# lists copies with their original path; older runs stored them under "root/" and "etc/"
 _ocs_sync_conflicts() {
-    local k d
+    local k d f orig found=0 rt=${OCS_ROOT%/} et=${OCS_SYSTEM_CONFIG%/*}
     for k in conflicts trash; do
         [[ -d $OCS_SYNC_DIR/$k ]] || continue
         for d in "$OCS_SYNC_DIR/$k"/*/; do
             [[ -d $d ]] || continue
-            printf '%s%s %s%s\n' "$_oc_b" "$k" "${d%/}" "$_oc_0"
-            (cd "$d" && find . -type f -o -type l) | sed 's#^\./#   #'
+            d=${d%/}
+            printf '%s%s %s%s  %s(%s)%s\n' "$_oc_b" "$k" "${d##*/}" "$_oc_0" "$_oc_d" \
+                "$([[ $k == conflicts ]] && echo 'replaced by the newer version from the other side' || echo 'deleted on the other side')" "$_oc_0"
+            while IFS= read -r f; do
+                case /$f in
+                    "$rt"/* | "$et"/*) orig=/$f ;;
+                    /root/*) orig=$rt/${f#root/} ;;
+                    /etc/*) orig=$et/${f#etc/} ;;
+                    *) orig=/$f ;;
+                esac
+                printf '   %s\n' "$orig"
+                ((found++))
+            done < <(cd "$d" && find . \( -type f -o -type l \) | sed 's#^\./##' | sort)
         done
     done
-    printf '%srestore: cp -a <copy> <original path>   (kept %s days)%s\n' "$_oc_d" "$OCS_SYNC_KEEP_DAYS" "$_oc_0"
+    ((found)) || { _ocs_info "no conflict or trash copies"; return 0; }
+    printf '%scopy of a file: %s/<conflicts|trash>/<time><original path>%s\n' "$_oc_d" "$OCS_SYNC_DIR" "$_oc_0"
+    printf '%srestore: cp -a %s/conflicts/<time><path> <path>   (kept %s days)%s\n' "$_oc_d" "$OCS_SYNC_DIR" "$OCS_SYNC_KEEP_DAYS" "$_oc_0"
 }
 
 # ---------------------------------------------------------------- misc ---

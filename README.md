@@ -210,9 +210,10 @@ Her çalıştırmada (iki tarafta da kilit alınarak):
   sshd'de root için `PermitRootLogin prohibit-password` (veya `forced-commands-only`) yeterlidir.
   Root ile ssh yapılamıyorsa setup, peer'daki `/root/.ssh/authorized_keys`'e eklenecek satırı yazar.
 - Kullanıcı ve grup adları (`ocp-admins`, kişiler) iki sunucuda aynı olmalıdır. Sahiplik isimle eşlenir.
-- `/etc/ocs/sync.env` (peer adı ve aralık) senkronlanmaz. `.git` de diğer dosyalar gibi senkronlanır: iki
-  sunucuda aynı aralıkta commit atılırsa yeni olan kazanır, diğer tarafın commit'i git geçmişinde görünmez
-  (dosyaları `conflicts/` altında kalır). Commit'leri tek bastion'dan atmak bu riski ortadan kaldırır.
+- Senkronlanmayanlar (her bastion'da yerel): `/opt/openshift/.git` (her bastion'ın kendi git geçmişi),
+  `/etc/ocs/backup.env` (lokasyona göre farklı NFS yolu) ve `/etc/ocs/sync.env` (peer adı, aralık).
+  Commit'lenen dosyaların kendisi (`install/`, `manifests/`) senkronlanır; her bastion'da `git status`
+  diğer bastion'dan gelen değişiklikleri gösterir.
 - etcd yedekleri (`backup/`) de senkronlanır. Yedek timer'ı iki bastion'da açıksa aynı cluster iki kez yedeklenir.
 
 ## Ayarlar (ortam değişkenleri)
