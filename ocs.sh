@@ -2128,53 +2128,57 @@ _ocs_sync_peer() { "${_SSH[@]}" "root@$_OCS_PEER" "$@"; }
 _OCS_SYNC_AWK_SIG='function sg(t,s,m,mo,u,g,l,  x){ if(t=="d") return t"|"mo"|"u"|"g; if(t=="l") return t"|"u"|"g"|"l;
   x=m; sub(/\..*/,"",x); return t"|"s"|"x"|"mo"|"u"|"g }'
 
+# awk note: names like RS, RT, FS, NR are gawk built-ins; arrays use a "z" prefix
 _ocs_sync_plan() { # base local remote now localwins-on-tie
     awk -F'\t' -v now="$4" -v settle="$OCS_SYNC_SETTLE" -v tie="$5" "$_OCS_SYNC_AWK_SIG"'
     { f = (FILENAME==ARGV[1]) ? 1 : (FILENAME==ARGV[2]) ? 2 : 3 }
     /^#/ { next }
-    { k=$1"\t"$2; K[k]=1 }
-    f==1 { B[k]=sg($3,$4,$5,$6,$7,$8,$9); next }
-    f==2 { L[k]=sg($3,$4,$5,$6,$7,$8,$9); LT[k]=$3; LM[k]=$5+0; next }
-    f==3 { R[k]=sg($3,$4,$5,$6,$7,$8,$9); RT[k]=$3; RM[k]=$5+0; next }
+    { k=$1"\t"$2; zK[k]=1 }
+    f==1 { zB[k]=sg($3,$4,$5,$6,$7,$8,$9); next }
+    f==2 { zL[k]=sg($3,$4,$5,$6,$7,$8,$9); zLT[k]=$3; zLM[k]=$5+0; next }
+    f==3 { zR[k]=sg($3,$4,$5,$6,$7,$8,$9); zRT[k]=$3; zRM[k]=$5+0; next }
     END {
-      for (k in K) {
-        b=(k in B)?B[k]:""; l=(k in L)?L[k]:""; r=(k in R)?R[k]:""
+      for (k in zK) {
+        b=(k in zB)?zB[k]:""; l=(k in zL)?zL[k]:""; r=(k in zR)?zR[k]:""
         lc=(l!=b); rc=(r!=b)
         if (!lc && !rc) continue
         if (lc && rc && l==r) continue
-        if ((lc && LT[k]=="f" && LM[k]>now-settle) || (rc && RT[k]=="f" && RM[k]>now-settle)) { print "skip\t"k; continue }
+        if ((lc && zLT[k]=="f" && zLM[k]>now-settle) || (rc && zRT[k]=="f" && zRM[k]>now-settle)) { print "skip\t"k; continue }
         if (lc && !rc) {
           if (l=="") print "rdel\t"k
-          else { if (r!="" && RT[k]!=LT[k]) print "rbak\t"k; print "push\t"k }
+          else { if (r!="" && zRT[k]!=zLT[k]) print "rbak\t"k; print "push\t"k }
           continue
         }
         if (rc && !lc) {
           if (r=="") print "ldel\t"k
-          else { if (l!="" && RT[k]!=LT[k]) print "lbak\t"k; print "pull\t"k }
+          else { if (l!="" && zRT[k]!=zLT[k]) print "lbak\t"k; print "pull\t"k }
           continue
         }
         if (l=="") { print "pull\t"k; continue }
         if (r=="") { print "push\t"k; continue }
-        if (LM[k]>RM[k] || (LM[k]==RM[k] && tie)) { if (RT[k]!=LT[k]) print "rbak\t"k; print "pushc\t"k }
-        else { if (RT[k]!=LT[k]) print "lbak\t"k; print "pullc\t"k }
+        if (zLM[k]>zRM[k] || (zLM[k]==zRM[k] && tie)) { if (zRT[k]!=zLT[k]) print "rbak\t"k; print "pushc\t"k }
+        else { if (zRT[k]!=zLT[k]) print "lbak\t"k; print "pullc\t"k }
       }
     }' "$1" "$2" "$3"
 }
 
-# new baseline: paths identical on both sides; keep the old entry where they still differ
+# new baseline: paths identical on both sides; keep the old entry where they still differ.
+# Prints "#diff<TAB>N" last: number of paths that still differ.
 _ocs_sync_newstate() { # base local remote
     awk -F'\t' "$_OCS_SYNC_AWK_SIG"'
     { f = (FILENAME==ARGV[1]) ? 1 : (FILENAME==ARGV[2]) ? 2 : 3 }
     /^#/ { next }
     { k=$1"\t"$2 }
-    f==1 { BL[k]=$0; next }
-    f==2 { LL[k]=$0; LS[k]=sg($3,$4,$5,$6,$7,$8,$9); K[k]=1; next }
-    f==3 { RS[k]=sg($3,$4,$5,$6,$7,$8,$9); K[k]=1; next }
+    f==1 { zBL[k]=$0; next }
+    f==2 { zLL[k]=$0; zLS[k]=sg($3,$4,$5,$6,$7,$8,$9); zK[k]=1; next }
+    f==3 { zRS[k]=sg($3,$4,$5,$6,$7,$8,$9); zK[k]=1; next }
     END {
-      for (k in K) {
-        if ((k in LS) && (k in RS) && LS[k]==RS[k]) print LL[k]
-        else if (k in BL) print BL[k]
+      d=0
+      for (k in zK) {
+        if ((k in zLS) && (k in zRS) && zLS[k]==zRS[k]) print zLL[k]
+        else { d++; if (k in zBL) print zBL[k] }
       }
+      print "#diff\t" d
     }' "$1" "$2" "$3"
 }
 
@@ -2204,7 +2208,7 @@ _ocs_sync() {
 
 _ocs_sync_run() { # [peer] [--dry-run] [--force] [-q]
     local peer=${OCS_SYNC_PEER:-} dry=0 force=0 me hello kv t0 t1 rt skew rproto rhost rroot retc tmp ts holder
-    local lgen rgen tie=0 n_del n_base pct i tree d k rc=0 res failed=0 a
+    local lgen rgen tie=0 n_del n_base pct i tree d k rc=0 res failed=0 a ndiff='?' ntotal='?'
     local -A cnts=()
     while (($#)); do
         case $1 in
@@ -2274,7 +2278,11 @@ _ocs_sync_run() { # [peer] [--dry-run] [--force] [-q]
 
     printf -v ts '%(%Y%m%d-%H%M%S)T' -1
     [[ $me < $rhost ]] && tie=1
-    _ocs_sync_plan "$tmp/base" "$tmp/l" "$tmp/r" "$t1" "$tie" | sort -t$'\t' -k2,2 -k3,3 >"$tmp/plan"
+    if ! _ocs_sync_plan "$tmp/base" "$tmp/l" "$tmp/r" "$t1" "$tie" >"$tmp/plan.u" 2>"$tmp/awk.err"; then
+        _ocs_sync_log err "planning failed, nothing done: $(head -1 "$tmp/awk.err")"
+        return 1
+    fi
+    sort -t$'\t' -k2,2 -k3,3 "$tmp/plan.u" >"$tmp/plan"
     while IFS=$'\t' read -r a _; do cnts[$a]=$((${cnts[$a]:-0} + 1)); done <"$tmp/plan"
 
     n_base=$(grep -vc '^#' "$tmp/base")
@@ -2300,10 +2308,11 @@ _ocs_sync_run() { # [peer] [--dry-run] [--force] [-q]
         fi
     done
 
-    printf -v res 'push %s, pull %s, delete here %s / there %s, conflicts %s, waiting %s' \
+    printf -v res 'sent %s, received %s, deleted here %s / on %s %s, conflicts %s, postponed %s' \
         $((${cnts[push]:-0} + ${cnts[pushc]:-0})) $((${cnts[pull]:-0} + ${cnts[pullc]:-0})) "${cnts[ldel]:-0}" \
-        "${cnts[rdel]:-0}" $((${cnts[pushc]:-0} + ${cnts[pullc]:-0})) "${cnts[skip]:-0}"
+        "$peer" "${cnts[rdel]:-0}" $((${cnts[pushc]:-0} + ${cnts[pullc]:-0})) "${cnts[skip]:-0}"
     if ((dry)); then
+        [[ -s $tmp/plan ]] || res='nothing to transfer, both sides identical'
         printf '%s⎈ ocs sync %s ⇄ %s%s  (dry run: %s)\n' "$_oc_c" "$me" "$rhost" "$_oc_0" "$res" >&2
         while IFS=$'\t' read -r a tree k; do
             _ocs_sync_treedir "$tree"; d=$REPLY
@@ -2352,28 +2361,43 @@ _ocs_sync_run() { # [peer] [--dry-run] [--force] [-q]
     # 3. new baseline from what is now identical on both sides
     _ocs_sync_scan >"$tmp/l2"
     if _ocs_sync_peer scan >"$tmp/r2" && (($(grep -c '^#OK' "$tmp/r2") == 2 && $(grep -c '^#OK' "$tmp/l2") == 2)); then
-        { printf '#gen\t%(%s)T\n' -1; _ocs_sync_newstate "$tmp/base" "$tmp/l2" "$tmp/r2"; } >"$tmp/state"
-        cp -f -- "$tmp/state" "$OCS_SYNC_DIR/state.$rhost.new" && mv -f -- "$OCS_SYNC_DIR/state.$rhost.new" "$OCS_SYNC_DIR/state.$rhost"
-        _ocs_sync_peer state-put "$me" <"$tmp/state" >/dev/null || failed=1
+        if _ocs_sync_newstate "$tmp/base" "$tmp/l2" "$tmp/r2" >"$tmp/ns" 2>"$tmp/awk.err" && [[ $(tail -1 "$tmp/ns") == '#diff'* ]]; then
+            ndiff=$(tail -1 "$tmp/ns" | cut -f2)
+            ntotal=$(grep -vc '^#' "$tmp/l2")
+            { printf '#gen\t%(%s)T\n' -1; grep -v '^#diff' "$tmp/ns"; } >"$tmp/state"
+            cp -f -- "$tmp/state" "$OCS_SYNC_DIR/state.$rhost.new" && mv -f -- "$OCS_SYNC_DIR/state.$rhost.new" "$OCS_SYNC_DIR/state.$rhost"
+            _ocs_sync_peer state-put "$me" <"$tmp/state" >/dev/null || failed=1
+        else
+            # never store a broken baseline: the next run starts from the old one
+            _ocs_sync_log err "baseline update failed: $(head -1 "$tmp/awk.err")"
+            failed=1
+        fi
     else
         failed=1
     fi
     _ocs_sync_gc
     _ocs_sync_peer gc >/dev/null 2>&1
+    # result: what was transferred + the verified state after the run (rescan of both sides)
+    if [[ $ndiff == 0 ]]; then
+        k="both sides identical ($ntotal paths)"
+    else
+        k="$ndiff of $ntotal paths still differ (postponed or failed), next run retries"
+    fi
+    [[ -s $tmp/plan ]] || res='nothing to transfer'
     {
         printf 'time=%(%F %T %z)T\npeer=%s\nresult=%s\n' -1 "$peer" "$([[ $failed == 0 ]] && echo ok || echo failed)"
-        printf 'summary=%s\n' "$res"
+        printf 'summary=%s\nstate=%s\n' "$res" "$k"
     } >"$OCS_SYNC_DIR/last"
     if ((failed)); then
-        _ocs_sync_log err "sync with $peer incomplete ($res); retried next run"
+        _ocs_sync_log err "sync with $peer incomplete: $res; $k"
         return 1
     fi
-    if [[ -s $tmp/plan ]]; then
-        _ocs_sync_log ok "sync with $peer: $res"
-        ((${cnts[pushc]:-0} + ${cnts[pullc]:-0})) && _ocs_sync_log warn "conflicts resolved (newer wins), losers in $OCS_SYNC_DIR/conflicts/$ts"
+    if [[ $ndiff == 0 ]]; then
+        _ocs_sync_log ok "sync with $peer: $res; $k"
     else
-        _ocs_sync_log ok "sync with $peer: in sync"
+        _ocs_sync_log warn "sync with $peer: $res; $k"
     fi
+    ((${cnts[pushc]:-0} + ${cnts[pullc]:-0})) && _ocs_sync_log warn "conflicts resolved (newer wins), losers in $OCS_SYNC_DIR/conflicts/$ts"
     return 0
 }
 
@@ -2459,7 +2483,14 @@ _ocs_sync_setup() { # peer [--interval MIN]
     fi
     _OCS_PEER=$peer
     _ocs_sync_sshcmd
-    out=$(_ocs_sync_peer hello 2>&1) || { _ocs_err "key works not yet: $out"; return 1; }
+    if ! out=$(_ocs_sync_peer hello 2>&1); then
+        if [[ $out == *sync-agent* || $out == *"command not found"* || $out == *"No such file"* ]]; then
+            _ocs_err "$peer runs an older ocs (or none) without 'ocs sync-agent': install the current version there (sudo ./install.sh -s), then re-run this setup"
+        else
+            _ocs_err "the sync key does not work yet on $peer: $out"
+        fi
+        return 1
+    fi
     [[ $out == *"proto=$OCS_SYNC_PROTO "* ]] || { _ocs_err "$peer runs an incompatible ocs: $out (update it first)"; return 1; }
     _ocs_ok "sync key authorized on $peer (forced command: ocs sync-agent)"
     [[ " $out " == *" group=$({ getent group "$OCS_GROUP" 2>/dev/null || grep "^$OCS_GROUP:" /etc/group; } | cut -d: -f3 | head -1) "* ]] ||
@@ -2472,6 +2503,28 @@ _ocs_sync_setup() { # peer [--interval MIN]
      on $peer:  ocs sync setup $me --interval $iv
      here:      ocs sync --dry-run   then   ocs sync
 EOF
+}
+
+# "next     2026-12-04 15:27:45 (in 4 min) · last 15:17:29" from systemd
+_ocs_sync_timer_line() {
+    command -v systemctl >/dev/null 2>&1 && [[ -d /run/systemd/system ]] || return 0
+    local nx la ns now st
+    st=$(systemctl is-active ocs-sync.timer 2>/dev/null)
+    if [[ $st != active ]]; then
+        printf '   %-8s %stimer %s%s\n' next "$_oc_r" "${st:-missing}" "$_oc_0"
+        return 0
+    fi
+    nx=$(systemctl show ocs-sync.timer -p NextElapseUSecRealtime --value 2>/dev/null)
+    la=$(systemctl show ocs-sync.timer -p LastTriggerUSec --value 2>/dev/null)
+    ns=$(date -d "$nx" +%s 2>/dev/null) || ns=''
+    printf -v now '%(%s)T' -1
+    if [[ -n $ns ]]; then
+        printf '   %-8s %s (in %s min)' next "$(date -d "@$ns" '+%F %T')" $(((ns - now + 59) / 60))
+    else
+        printf '   %-8s %s' next "${nx:--}"
+    fi
+    [[ -n $la && $la != n/a ]] && printf '  %s· last trigger %s%s' "$_oc_d" "$(date -d "$la" +%T 2>/dev/null || echo "$la")" "$_oc_0"
+    printf '\n'
 }
 
 _ocs_sync_status() {
@@ -2487,8 +2540,7 @@ _ocs_sync_status() {
     elif [[ ! -r $OCS_SYNC_DIR/sync.log ]]; then
         printf '   %sno run yet (no state yet)%s\n' "$_oc_d" "$_oc_0"
     fi
-    command -v systemctl >/dev/null 2>&1 && [[ -d /run/systemd/system ]] &&
-        systemctl list-timers ocs-sync.timer --no-pager 2>/dev/null | sed -n '2p' | sed 's/^/   next     /'
+    _ocs_sync_timer_line
     [[ -r $OCS_SYNC_DIR/sync.log ]] && { printf '   %slast log lines:%s\n' "$_oc_d" "$_oc_0"; tail -n 5 "$OCS_SYNC_DIR/sync.log" | sed 's/^/     /'; }
     return 0
 }

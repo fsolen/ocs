@@ -3,7 +3,9 @@
 set -eu
 
 apk add -q --no-cache bash bash-completion curl fzf python3 less ncurses git openssh-keygen coreutils \
-    openssh rsync findutils acl >/dev/null
+    openssh rsync findutils acl gawk >/dev/null
+# RHEL's awk is gawk (built-in names like RS/RT): test with the same
+ln -sf /usr/bin/gawk /usr/local/bin/awk
 # real ssh for ocs sync between the two demo bastions; /usr/bin/ssh becomes the node mock below
 mv /usr/bin/ssh /usr/bin/ssh.real
 ssh-keygen -A >/dev/null
