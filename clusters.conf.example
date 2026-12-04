@@ -1,25 +1,29 @@
 # ocs cluster definitions
 #
-# name | env | api | kubeconfig | description
+# name | site | env | api | oauth | kubeconfig | description | backup
 #
 #   name        unique id, used as `ocs <name>` (letters, digits, . _ -)
+#   site        location of the cluster: ocs -s <site> ..., ocs backup etcd set-timer -s <site>
 #   env         prod / stage / test / dev / lab ...  (prod => red badge + confirmation)
 #   api         https://api.<cluster>.<domain>:6443
+#   oauth       OAuth URL for the 443 check (empty: oauth-openshift.apps.<cluster>.<domain>)
 #   kubeconfig  path to a static kubeconfig (e.g. installer auth/kubeconfig; ~ allowed),
-#               empty => /opt/openshift/<name>/auth/kubeconfig when the cluster folder exists
+#               empty => /opt/openshift/<name>/auth/kubeconfig when the cluster folder exists,
 #               or "login" => no static credentials: switching asks username + password
-#               (any cluster accepts `ocs login`; logins live only in the current terminal session)
+#               (logins live only in the current terminal session)
 #   description free text
+#   backup      daily etcd backup time HH:MM (24h) on the bastion of its site; empty = no scheduled backup
 #
 # /etc/ocs/clusters.conf is loaded first, ~/.config/ocs/clusters.conf overrides by name.
+# Older column orders are still read; `ocs config convert` rewrites a file in this order.
 
-# Clusters installed with the shared `kni` user: installer kubeconfig per cluster dir
-# prod-ist  | prod  | https://api.prod-ist.example.com:6443  | /home/kni/clusters/prod-ist/auth/kubeconfig  | Production Istanbul
-# prod-ank  | prod  | https://api.prod-ank.example.com:6443  | /home/kni/clusters/prod-ank/auth/kubeconfig  | Production Ankara
-# stage-01  | stage | https://api.stage-01.example.com:6443  | /home/kni/clusters/stage-01/auth/kubeconfig  | Staging
+# Cluster folder (/opt/openshift/<name>): leave the kubeconfig column empty
+# prod-ist  | ist | prod  | https://api.prod-ist.example.com:6443 | |                                             | Production Istanbul | 01:30
+# stage-01  | ist | stage | https://api.stage-01.example.com:6443 | |                                             | Staging             | 02:15
+# prod-ank  | ank | prod  | https://api.prod-ank.example.com:6443 | |                                             | Production Ankara   | 01:30
 
-# Clusters whose Linux user is named after the cluster
-# lab-sno   | lab   | https://api.lab-sno.example.com:6443   | /home/lab-sno/auth/kubeconfig                | SNO lab
+# Installer kubeconfig elsewhere (e.g. the shared `kni` user)
+# lab-sno   | ank | lab   | https://api.lab-sno.example.com:6443  | | /home/kni/clusters/lab-sno/auth/kubeconfig  | SNO lab             | 03:00
 
-# Personal login (OAuth / LDAP), per terminal session, revoked when the session ends
-# dev-01    | dev   | https://api.dev-01.example.com:6443    | login                                        | Dev cluster
+# Personal login (OAuth / LDAP), per terminal session; custom OAuth URL
+# dev-01    | ist | dev   | https://api.dev-01.example.com:6443   | https://oauth.dev-01.example.com | login | Dev cluster |

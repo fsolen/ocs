@@ -77,11 +77,11 @@ Açık shell'ler (v0.1.0+) dosyanın değiştiğini fark eder ve bir sonraki `oc
 `/etc/ocs/clusters.conf` önce, `~/.config/ocs/clusters.conf` sonra okunur. Aynı isimdeki tanımı kullanıcı dosyası ezer.
 
 ```
-# name     | env   | api                                    | kubeconfig                                   | açıklama
-prod-ist   | prod  | https://api.prod-ist.example.com:6443  | /home/kni/clusters/prod-ist/auth/kubeconfig  | Production Istanbul
-stage-01   | stage | https://api.stage-01.example.com:6443  | /home/kni/clusters/stage-01/auth/kubeconfig  | Staging
-lab-sno    | lab   | https://api.lab-sno.example.com:6443   | ~/auth/kubeconfig                            | SNO lab (lab-sno kullanıcısı)
-dev-01     | dev   | https://api.dev-01.example.com:6443    | login                                        | OAuth/LDAP ile login
+# name   | site | env   | api                                   | oauth | kubeconfig                                  | açıklama                      | backup
+prod-ist | ist  | prod  | https://api.prod-ist.example.com:6443 |       |                                             | Production Istanbul           | 01:30
+stage-01 | ist  | stage | https://api.stage-01.example.com:6443 |       | /home/kni/clusters/stage-01/auth/kubeconfig | Staging                       | 02:15
+lab-sno  | ank  | lab   | https://api.lab-sno.example.com:6443  |       | ~/auth/kubeconfig                           | SNO lab (lab-sno kullanıcısı) |
+dev-01   | ank  | dev   | https://api.dev-01.example.com:6443   |       | login                                       | OAuth/LDAP ile login          |
 ```
 
 - **kubeconfig = boş**: cluster klasörü varsa `/opt/openshift/<ad>/auth/kubeconfig` kullanılır, yoksa `login` gibi davranır.
@@ -91,8 +91,14 @@ dev-01     | dev   | https://api.dev-01.example.com:6443    | login             
 - Toplu login'de (`--all`, `-e`, `-m`) kullanıcı adı ve parola bir kez sorulur. Parola `oc login`'e standart girdiden verilir
   (`ps` çıktısında görünmez, loglanmaz). OAuth (443) erişilemeyen cluster'lar denenmeden atlanır, sonunda özet gösterilir.
 - Arama ve eşleşme yalnızca **cluster adına** göre yapılır; açıklama alanı aranmaz.
-- **6. sütun (isteğe bağlı)**: OAuth adresi. `ocs status` 443 kontrolünü ve `ocs login` öncesi uyarıyı bu adresle yapar.
+- Sütun sırası: `name | site | env | api | oauth | kubeconfig | description | backup`. Boş sütunlar boş bırakılabilir.
+- Eski sıradaki satırlar (`name | env | api | kubeconfig | açıklama ...`) hâlâ okunur ve uyarı verilir;
+  `ocs config convert` dosyayı yedeğini alarak yeni sıraya çevirir (sistem dosyası için gerekirse sudo ile kendini çalıştırır).
+  Dosya bastion'lar arasında sync edildiği için iki sunucuda da aynı ocs sürümü olmalı.
+- **oauth** (isteğe bağlı): OAuth adresi. `ocs status` 443 kontrolünü ve `ocs login` öncesi uyarıyı bu adresle yapar.
   Boşsa API adresinden türetilir: `api.<cluster>.<domain>` → `https://oauth-openshift.apps.<cluster>.<domain>`.
+- **site** (isteğe bağlı): cluster'ın lokasyonu. `ocs -s`, `ls/status/each/login -s` ve yedek timer'ı bununla süzer.
+- **backup** (isteğe bağlı, HH:MM): günlük etcd yedek saati. Boşsa otomatik yedek alınmaz.
 - **env** rengi ve prod korumasını belirler: `prod*`, `prd*` ve `live` prod sayılır.
 
 ## Kullanım
@@ -102,6 +108,7 @@ ocs                      # interaktif seçici: ready durumu, kullanıcı ve sür
 ocs prod-ist             # doğrudan geçiş
 ocs stage                # benzersiz önek/alt metin eşleşmesi yeterli; birden fazla eşleşirse menü açılır
 ocs -m prod              # sadece adı regex ile eşleşen cluster'lar (grep -iE gibi); tek eşleşme varsa doğrudan geçer
+ocs -s ist [-e prod]     # bir sitenin (ve ortamın) cluster'ları; -s/-e/-m ls, status, each, login ve backup'ta da var
 ocs -                    # önceki cluster'a dön (namespace'i de hatırlar)
 ocs ns                   # namespace seçici
 ocs ns myapp             # doğrudan namespace
@@ -120,6 +127,7 @@ ocs each -e prod -- oc get clusterversion   # birden fazla cluster'da komut çal
 ocs shell stage-01       # cluster'a bağlı alt kabuk aç (exit ile geri dön)
 ocs off                  # bu kabukta cluster seçimini kaldır
 ocs edit [-s]            # kullanıcı (-s: sistem) config'ini düzenle
+ocs config convert       # eski sütun sırasındaki clusters.conf'u yeni sıraya çevir (yedek alır)
 ocs version / reload     # yüklü sürüm ve dosya yolu / ocs'yi bu shell'e yeniden yükle (bash yeniden başlamaz)
 ```
 
@@ -162,10 +170,25 @@ dosyalar `g+rw`). Kök dizin bir git reposudur; yalnızca `install/` ve `manifes
 | `ocs fix-perms [ad\|--all]` | Grup/izin onarımı (başkasına ait dosyalar için `sudo`) |
 | `ocs join` / `sudo ocs root-setup [kullanıcı]` | Gruba katıl (sudo, `newgrp` ile hemen aktif) / kök dizini oluştur-onar ve kullanıcıyı gruba ekle |
 
-**Yedekleme:** `sudo ./install.sh -s`, `ocs-etcd-backup.timer`'ı (günlük, root olarak) kurar ve etkinleştirir.
-Ayarlar `/etc/ocs/backup.env` içinde: `OCS_BACKUP_ROOT` (ör. NFS bağlama noktası, `<kök>/<cluster>/etcd/<tarih>`),
-`OCS_BACKUP_KEEP=30`. Timer yalnızca klasörü, statik kubeconfig'i ve ssh anahtarı olan cluster'ları yedekler;
-`login` tipindekiler atlanır. NFS `root_squash` ile bağlıysa root yazamaz: installer bunu kontrol edip uyarır.
+**etcd yedekleri (site bazlı):** `clusters.conf`'taki `site` ve `backup` (HH:MM) sütunları her cluster'ın
+lokasyonunu ve günlük yedek saatini belirler; `backup` boşsa o cluster otomatik yedeklenmez. Her bastion yalnızca
+kendi sitesinin timer'ını kurar:
+
+```bash
+ocs backup etcd set-timer -s ist      # bu bastion: ist sitesindeki cluster'lar (10 dk'da bir kontrol, --tick)
+ocs backup etcd status [-s ist]       # cluster başına saat, son yedek, bugünkü durum
+ocs backup etcd -s ist [-e prod]      # elle: eşleşen tüm cluster'lar, sırayla
+ocs backup etcd prod-ist              # elle: tek cluster      (kısaltmalar: ocs etcd backup ..., ocs etcdbackup ...)
+ocs backup etcd unset-timer
+```
+
+- Timer her turda `ocs backup etcd --due -s <site>` çalıştırır: saati geçmiş ve o saatten sonra yedeği olmayan
+  cluster'lar sırayla (aynı anda değil) yedeklenir. Bastion kapalıyken kaçan yedek açılınca alınır; başarısız yedek
+  sonraki turlarda tekrar denenir (günde en fazla `OCS_BACKUP_RETRIES=3`).
+- Yedek her zaman `/opt/openshift/<cluster>/auth/kubeconfig` ve `ssh/` anahtarıyla alınır (kişisel login'ler değil).
+- `/etc/ocs/backup.env` (senkronlanmaz): `OCS_BACKUP_ROOT` (ör. NFS, `<kök>/<cluster>/etcd/<tarih>`),
+  `OCS_BACKUP_KEEP=30`, `OCS_BACKUP_RETRIES=3`. Elle çalıştırmalar da bu dosyayı okur.
+- Eski sürümlerin kurduğu, tüm cluster'ları yedekleyen günlük timer `install.sh -s` tarafından kaldırılır.
 
 **Mevcut kurulumları taşıma (kni IPI):**
 

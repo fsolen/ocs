@@ -10,7 +10,7 @@
 # except for group/permission repairs of the root.
 #
 # System install also prepares the cluster folder root (OCS_ROOT, default /opt/openshift) shared by
-# group OCS_GROUP (default ocp-admins) as a git repo, and the daily etcd backup timer.
+# group OCS_GROUP (default ocp-admins) as a git repo. etcd backups: ocs backup etcd set-timer -s <site>.
 #
 set -euo pipefail
 
@@ -177,10 +177,12 @@ if [[ $MODE == system ]]; then
     if [[ ! -e /etc/ocs/backup.env ]]; then
         install -d -m 0755 /etc/ocs
         cat >/etc/ocs/backup.env <<'ENVEOF'
-# ocs etcd backup timer settings (ocs-etcd-backup.service)
+# ocs etcd backup settings of this bastion (not synced)
 # Backups go to $OCS_BACKUP_ROOT/<cluster>/etcd/<timestamp>; empty = /opt/openshift/<cluster>/backup/etcd
 OCS_BACKUP_ROOT=
 OCS_BACKUP_KEEP=30
+# attempts per cluster and day for scheduled backups
+OCS_BACKUP_RETRIES=3
 ENVEOF
         fix "created /etc/ocs/backup.env"
     else
@@ -195,43 +197,17 @@ ENVEOF
             warn "backup root $bro missing or not writable by root (NFS root_squash?): the timer runs as root"
         fi
     fi
-    if [[ -d $UNIT_DIR ]]; then
-        cat >"$UNIT_DIR/ocs-etcd-backup.service" <<UNITEOF
-[Unit]
-Description=ocs: etcd backup of all OpenShift clusters in $ROOT_DIR
-Wants=network-online.target
-After=network-online.target
-
-[Service]
-Type=oneshot
-Environment=HOME=/root OCS_ROOT=$ROOT_DIR OCS_GROUP=$GROUP NO_COLOR=1
-EnvironmentFile=-/etc/ocs/backup.env
-ExecStart=$BIN backup etcd --all
-Nice=10
-UNITEOF
-        cat >"$UNIT_DIR/ocs-etcd-backup.timer" <<'UNITEOF'
-[Unit]
-Description=Daily ocs etcd backup
-
-[Timer]
-OnCalendar=daily
-RandomizedDelaySec=30min
-Persistent=true
-
-[Install]
-WantedBy=timers.target
-UNITEOF
-        if [[ -d /run/systemd/system ]]; then
-            if systemctl daemon-reload && systemctl enable --now ocs-etcd-backup.timer >/dev/null 2>&1; then
-                ok "timer ocs-etcd-backup.timer enabled (systemctl list-timers ocs-etcd-backup.timer)"
-            else
-                warn "could not enable ocs-etcd-backup.timer"
-            fi
-        else
-            warn "systemd not running: units written to $UNIT_DIR, timer not enabled"
-        fi
+    # etcd backups are scheduled per site and bastion: ocs backup etcd set-timer -s <site>
+    # (the timer of older versions backed up every cluster from every bastion: removed)
+    if [[ -f $UNIT_DIR/ocs-etcd-backup.service ]] && grep -q 'backup etcd --all' "$UNIT_DIR/ocs-etcd-backup.service"; then
+        systemctl disable --now ocs-etcd-backup.timer >/dev/null 2>&1 || true
+        rm -f -- "$UNIT_DIR/ocs-etcd-backup.service" "$UNIT_DIR/ocs-etcd-backup.timer"
+        systemctl daemon-reload >/dev/null 2>&1 || true
+        fix "removed the old all-cluster etcd backup timer: schedule per site with  ocs backup etcd set-timer -s <site>"
+    elif [[ -f $UNIT_DIR/ocs-etcd-backup.service ]]; then
+        ok "etcd backup timer: site $(sed -n 's/^ExecStart=.* -s \([^ ]*\).*/\1/p' "$UNIT_DIR/ocs-etcd-backup.service")"
     else
-        warn "no systemd ($UNIT_DIR missing): daily etcd backup timer not installed; use cron: ocs backup etcd --all"
+        ok "etcd backup timer not set on this bastion (ocs backup etcd set-timer -s <site>)"
     fi
 fi
 

@@ -53,6 +53,8 @@ _OCS_SELF_MTIME=$(_ocs_mtime "$_OCS_SELF")
 : "${OCS_RELEASE_IMAGE:=quay.io/openshift-release-dev/ocp-release}"
 : "${OCS_BACKUP_ROOT:=}"          # etcd backups: <root>/<cluster>/etcd/<ts> (empty: <cluster folder>/backup)
 : "${OCS_BACKUP_KEEP:=30}"        # etcd backups kept per cluster
+: "${OCS_BACKUP_RETRIES:=3}"      # scheduled backup: attempts per cluster and day
+: "${OCS_BACKUP_STATE:=/var/lib/ocs/backup}"  # retry counters of scheduled backups
 : "${OCS_SYNC_DIR:=/var/lib/ocs/sync}"  # sync key, baselines, conflicts/, trash/, log (root only)
 : "${OCS_SYNC_SSH:=ssh}"          # ssh client used by ocs sync
 : "${OCS_SYNC_RSYNC_OPTS:=-aHAX}" # archive + hard links + ACLs + xattrs (delta transfer is rsync's default)
@@ -144,21 +146,104 @@ _ocs_badge() { # env [width]
 #   kubeconfig: path to a static kubeconfig (e.g. installer auth/kubeconfig),
 #               or empty / "login" => no static credentials, `ocs login` (per terminal session)
 
+# clusters.conf columns:  name | site | env | api | oauth | kubeconfig | description | backup
+# Older orders are still read (column 3 holds the API address there):
+#   name | env | api | kubeconfig | description [| oauth]             (<= 0.3)
+#   name | env | api | kubeconfig | description | site | backup | oauth (0.4)
+# -> _F[0..7] in the current order, _F_OLD=1 for an old line
+_ocs_conf_fields() { # line
+    local -a c
+    local x i
+    IFS='|' read -r -a c <<<"$1"
+    for i in 0 1 2 3 4 5 6 7; do _ocs_trim "${c[i]:-}"; c[i]=$REPLY; done
+    x=${c[2]}
+    if [[ $x == *://* || $x == api.* || $x =~ :[0-9]+$ ]]; then
+        _F_OLD=1
+        if [[ -z ${c[6]} && -z ${c[7]} && ( ${c[5]} == *://* || ${c[5]} == *.* ) ]]; then
+            _F=("${c[0]}" '' "${c[1]}" "${c[2]}" "${c[5]}" "${c[3]}" "${c[4]}" '')
+        else
+            _F=("${c[0]}" "${c[5]}" "${c[1]}" "${c[2]}" "${c[7]}" "${c[3]}" "${c[4]}" "${c[6]}")
+        fi
+    else
+        _F_OLD=0
+        _F=("${c[@]:0:8}")
+    fi
+}
+
+# Rewrite a clusters.conf in the current column order (comments kept, aligned, backup copy).
+_ocs_config_convert() { # [file]
+    local f=${1:-$OCS_SYSTEM_CONFIG} line tmp n=0 i cw=(4 4 3 3 5 10 11 6)
+    local -a rows=() kinds=()
+    [[ -r $f ]] || { _ocs_err "cannot read $f"; return 1; }
+    if [[ ! -w $f ]]; then
+        command -v sudo >/dev/null 2>&1 || { _ocs_err "$f is not writable"; return 1; }
+        sudo -- "$_OCS_SELF" config convert "$f"
+        return
+    fi
+    while IFS= read -r line || [[ -n $line ]]; do
+        _ocs_trim "$line"
+        if [[ -z $REPLY || $REPLY == \#* ]]; then
+            rows+=("$line") kinds+=(c)
+            continue
+        fi
+        _ocs_conf_fields "$REPLY"
+        ((_F_OLD)) && ((n++))
+        rows+=("$(printf '%s\x1f' "${_F[@]}")") kinds+=(r)
+        for i in 0 1 2 3 4 5 6 7; do ((${#_F[i]} > cw[i])) && cw[i]=${#_F[i]}; done
+    done <"$f"
+    ((n)) || { _ocs_ok "$f already uses the current column order"; return 0; }
+    tmp=$(mktemp "$f.XXXX") || return 1
+    for i in "${!rows[@]}"; do
+        if [[ ${kinds[i]} == c ]]; then
+            # the old column legend line is replaced by the new one
+            if [[ ${rows[i]} =~ ^#[[:space:]]*name[[:space:]]*\| ]]; then
+                printf '# %-*s | %-*s | %-*s | %-*s | %-*s | %-*s | %-*s | %s\n' $((cw[0] - 2)) name "${cw[1]}" site "${cw[2]}" env \
+                    "${cw[3]}" api "${cw[4]}" oauth "${cw[5]}" kubeconfig "${cw[6]}" description backup
+            else
+                printf '%s\n' "${rows[i]}"
+            fi
+            continue
+        fi
+        IFS=$'\x1f' read -r -a _F <<<"${rows[i]}"
+        printf '%-*s | %-*s | %-*s | %-*s | %-*s | %-*s | %-*s | %s\n' "${cw[0]}" "${_F[0]}" "${cw[1]}" "${_F[1]:-}" \
+            "${cw[2]}" "${_F[2]:-}" "${cw[3]}" "${_F[3]:-}" "${cw[4]}" "${_F[4]:-}" "${cw[5]}" "${_F[5]:-}" \
+            "${cw[6]}" "${_F[6]:-}" "${_F[7]:-}"
+    done | sed 's/[[:space:]]*$//' >"$tmp"
+    cp -p -- "$f" "$f.bak-$(printf '%(%Y%m%d-%H%M%S)T' -1)" || { rm -f -- "$tmp"; return 1; }
+    chmod --reference="$f" "$tmp" 2>/dev/null
+    mv -f -- "$tmp" "$f" || return 1
+    _ocs_ok "$f: $n line(s) converted to: name | site | env | api | oauth | kubeconfig | description | backup (backup copy kept)"
+}
+
 _ocs_load() {
-    local quiet=${1:-} f line name env api kc desc oauth i idx dir
-    _OCS_N=() _OCS_E=() _OCS_A=() _OCS_K=() _OCS_D=() _OCS_R=() _OCS_O=()
+    local quiet=${1:-} f line name env api kc desc site bt oauth i idx dir
+    _OCS_N=() _OCS_E=() _OCS_A=() _OCS_K=() _OCS_D=() _OCS_R=() _OCS_O=() _OCS_S=() _OCS_B=()
     for f in "$OCS_SYSTEM_CONFIG" "$OCS_USER_CONFIG"; do
         [[ -r $f ]] || continue
         while IFS= read -r line || [[ -n $line ]]; do
             _ocs_trim "$line"; line=$REPLY
             [[ -z $line || $line == \#* ]] && continue
-            IFS='|' read -r name env api kc desc oauth <<<"$line"
+            _ocs_conf_fields "$line"
+            name=${_F[0]} site=${_F[1]} env=${_F[2]} api=${_F[3]} oauth=${_F[4]} kc=${_F[5]} desc=${_F[6]} bt=${_F[7]}
+            if ((_F_OLD)) && [[ -z $quiet && $_OCS_WARNED != *"|old:$f|"* ]]; then
+                _ocs_warn "${f}: old column order, convert with: ocs config convert"
+                _OCS_WARNED+="|old:$f|"
+            fi
             _ocs_trim "$name"; name=$REPLY
             _ocs_trim "$env";  env=${REPLY:-other}
             _ocs_trim "$api";  api=${REPLY%/}
             _ocs_trim "$kc";   kc=$REPLY
             _ocs_trim "$desc"; desc=$REPLY
-            _ocs_trim "${oauth:-}"; oauth=${REPLY%/}
+            _ocs_trim "$site"; site=$REPLY
+            _ocs_trim "$bt"; bt=$REPLY
+            _ocs_trim "$oauth"; oauth=${REPLY%/}
+            if [[ -n $bt && ! $bt =~ ^([01][0-9]|2[0-3]):[0-5][0-9]$ ]]; then
+                if [[ -z $quiet && $_OCS_WARNED != *"|bt:$name:$bt|"* ]]; then
+                    _ocs_warn "${f}: $name: backup time '$bt' is not HH:MM (24h), no scheduled backup"
+                    _OCS_WARNED+="|bt:$name:$bt|"
+                fi
+                bt=''
+            fi
             if [[ ! $name =~ ^[A-Za-z0-9._-]+$ || -z $api ]]; then
                 if [[ -z $quiet && $_OCS_WARNED != *"|$f:$line|"* ]]; then
                     _ocs_warn "${f}: invalid line skipped: $line"
@@ -180,7 +265,8 @@ _ocs_load() {
             for i in "${!_OCS_N[@]}"; do
                 [[ ${_OCS_N[i]} == "$name" ]] && { idx=$i; break; }
             done
-            _OCS_N[idx]=$name _OCS_E[idx]=$env _OCS_A[idx]=$api _OCS_K[idx]=$kc _OCS_D[idx]=$desc _OCS_R[idx]=$dir _OCS_O[idx]=$oauth
+            _OCS_N[idx]=$name _OCS_E[idx]=$env _OCS_A[idx]=$api _OCS_K[idx]=$kc _OCS_D[idx]=$desc _OCS_R[idx]=$dir _OCS_O[idx]=$oauth \
+                _OCS_S[idx]=$site _OCS_B[idx]=$bt
         done <"$f"
     done
     if ((${#_OCS_N[@]} == 0)) && [[ -z $quiet ]]; then
@@ -232,27 +318,62 @@ _ocs_src_kc() {
 }
 
 # exact/prefix/substring match on the cluster name; picker (pre-filtered) when ambiguous
-# Keep only clusters whose name matches REGEX (case-insensitive, like `grep -iE`).
-_ocs_filter() { # regex
-    local re=${1,,} i fn=() fe=() fa=() fk=() fd=() fr=() fo=()
-    for i in "${!_OCS_N[@]}"; do
-        [[ ${_OCS_N[i],,} =~ $re ]] || continue
-        fn+=("${_OCS_N[i]}") fe+=("${_OCS_E[i]}") fa+=("${_OCS_A[i]}") fk+=("${_OCS_K[i]}") fd+=("${_OCS_D[i]}") fr+=("${_OCS_R[i]}") fo+=("${_OCS_O[i]}")
+# Keep only the clusters at the given indexes (in that order).
+_ocs_keep() { # index...
+    local i fn=() fe=() fa=() fk=() fd=() fr=() fo=() fs=() fb=()
+    for i; do
+        fn+=("${_OCS_N[i]}") fe+=("${_OCS_E[i]}") fa+=("${_OCS_A[i]}") fk+=("${_OCS_K[i]}") fd+=("${_OCS_D[i]}")
+        fr+=("${_OCS_R[i]}") fo+=("${_OCS_O[i]}") fs+=("${_OCS_S[i]}") fb+=("${_OCS_B[i]}")
     done
-    _OCS_N=("${fn[@]}") _OCS_E=("${fe[@]}") _OCS_A=("${fa[@]}") _OCS_K=("${fk[@]}") _OCS_D=("${fd[@]}") _OCS_R=("${fr[@]}") _OCS_O=("${fo[@]}")
-    ((${#_OCS_N[@]})) || { _ocs_err "no cluster name matches '$1'"; return 1; }
+    _OCS_N=("${fn[@]}") _OCS_E=("${fe[@]}") _OCS_A=("${fa[@]}") _OCS_K=("${fk[@]}") _OCS_D=("${fd[@]}")
+    _OCS_R=("${fr[@]}") _OCS_O=("${fo[@]}") _OCS_S=("${fs[@]}") _OCS_B=("${fb[@]}")
 }
 
-# Parse a leading "-m REGEX" -> _OCS_M (regex), _OCS_SHIFT (args consumed)
-_ocs_opt_m() {
-    _OCS_M='' _OCS_SHIFT=0
-    case ${1:-} in
-        -m | --match)
-            [[ -n ${2:-} ]] || { _ocs_err "-m needs a pattern"; return 2; }
-            _OCS_M=$2 _OCS_SHIFT=2 ;;
-        -m?*) _OCS_M=${1#-m} _OCS_SHIFT=1 ;;
-        --match=*) _OCS_M=${1#*=} _OCS_SHIFT=1 ;;
-    esac
+# site filter: one site or a comma list, case-insensitive
+_ocs_site_match() { # cluster-site filter
+    local x
+    [[ -n $1 ]] || return 1
+    for x in ${2//,/ }; do [[ ${1,,} == "${x,,}" ]] && return 0; done
+    return 1
+}
+
+# Apply -m regex (name, like grep -iE), -e env (prefix) and -s site filters.
+_ocs_filters() { # regex env site
+    local re=${1,,} env=${2,,} site=$3 i keep=() what=''
+    [[ -n $re || -n $env || -n $site ]] || return 0
+    for i in "${!_OCS_N[@]}"; do
+        [[ -z $re || ${_OCS_N[i],,} =~ $re ]] || continue
+        [[ -z $env || ${_OCS_E[i],,} == "$env"* ]] || continue
+        [[ -z $site ]] || _ocs_site_match "${_OCS_S[i]}" "$site" || continue
+        keep+=("$i")
+    done
+    _ocs_keep "${keep[@]}"
+    ((${#_OCS_N[@]})) && return 0
+    [[ -n $re ]] && what+=" name~$1"
+    [[ -n $env ]] && what+=" env=$2"
+    [[ -n $site ]] && what+=" site=$3"
+    _ocs_err "no cluster matches:$what"
+    return 1
+}
+
+_ocs_filter() { _ocs_filters "$1" '' ''; }
+
+# Parse leading -m REGEX / -e ENV / -s SITE -> _OCS_M _OCS_FE _OCS_FS, _OCS_SHIFT (args consumed)
+_ocs_opts() {
+    _OCS_SHIFT=0
+    while (($#)); do
+        case $1 in
+            -m | --match | -e | --env | -s | --site)
+                [[ -n ${2:-} ]] || { _ocs_err "$1 needs a value"; return 2; }
+                case $1 in -m | --match) _OCS_M=$2 ;; -e | --env) _OCS_FE=$2 ;; *) _OCS_FS=$2 ;; esac
+                shift 2; _OCS_SHIFT=$((_OCS_SHIFT + 2)) ;;
+            -m?*) _OCS_M=${1#-m}; shift; ((_OCS_SHIFT++)) ;;
+            --match=*) _OCS_M=${1#*=}; shift; ((_OCS_SHIFT++)) ;;
+            --env=*) _OCS_FE=${1#*=}; shift; ((_OCS_SHIFT++)) ;;
+            --site=*) _OCS_FS=${1#*=}; shift; ((_OCS_SHIFT++)) ;;
+            *) break ;;
+        esac
+    done
     return 0
 }
 
@@ -266,13 +387,17 @@ _ocs_resolve() {
 
 _ocs_widths() {
     local i h
-    _OCS_NW=4 _OCS_EW=3 _OCS_HW=4
+    _OCS_NW=4 _OCS_EW=3 _OCS_HW=4 _OCS_SW=0
     for i in "${!_OCS_N[@]}"; do
+        ((${#_OCS_S[i]} > _OCS_SW)) && _OCS_SW=${#_OCS_S[i]}
         h=${_OCS_A[i]#*://}; h=${h%%/*}
         ((${#_OCS_N[i]} > _OCS_NW)) && _OCS_NW=${#_OCS_N[i]}
         ((${#_OCS_E[i]} > _OCS_EW)) && _OCS_EW=${#_OCS_E[i]}
         ((${#h} > _OCS_HW)) && _OCS_HW=${#h}
     done
+    # SITE column only when at least one cluster has a site
+    ((_OCS_SW)) && ((_OCS_SW < 4)) && _OCS_SW=4
+    return 0
 }
 
 _ocs_line() { # index [extra-column] -> REPLY, plus _L_PRE / _L_NAME / _L_POST for the picker
@@ -284,7 +409,9 @@ _ocs_line() { # index [extra-column] -> REPLY, plus _L_PRE / _L_NAME / _L_POST f
     _ocs_badge "${_OCS_E[i]}" "$_OCS_EW"
     _L_PRE="$mark$REPLY"
     printf -v _L_NAME '%s%-*s%s' "$_oc_b" "$_OCS_NW" "${_OCS_N[i]}" "$_oc_0"
-    printf -v _L_POST ' %s%-*s%s  %s%s' "$_oc_d" "$_OCS_HW" "$host" "$_oc_0" "${extra:+$extra  }" "${_OCS_D[i]}"
+    local site=''
+    ((_OCS_SW)) && printf -v site '%s%-*s%s  ' "$_oc_c" "$_OCS_SW" "${_OCS_S[i]:--}" "$_oc_0"
+    printf -v _L_POST ' %s%s%-*s%s  %s%s' "$site" "$_oc_d" "$_OCS_HW" "$host" "$_oc_0" "${extra:+$extra  }" "${_OCS_D[i]}"
     REPLY="$_L_PRE $_L_NAME $_L_POST"
 }
 
@@ -542,8 +669,8 @@ _ocs_summary() {
 
 _ocs_select() { # [query]
     _ocs_load || return 1
-    if [[ -n ${_OCS_M:-} ]]; then
-        _ocs_filter "$_OCS_M" || return 1
+    if [[ -n ${_OCS_M:-}${_OCS_FE:-}${_OCS_FS:-} ]]; then
+        _ocs_filters "${_OCS_M:-}" "${_OCS_FE:-}" "${_OCS_FS:-}" || return 1
         if ((${#_OCS_N[@]} == 1)); then
             _ocs_use 0
         else
@@ -621,20 +748,23 @@ _ocs_oauth_down() { # index  -> 0 when the OAuth endpoint (443) does not answer 
 _ocs_login_usage() {
     cat <<'EOF'
 usage: ocs login [cluster]                 login to one "login" cluster (default: current / picker)
-       ocs login --all | -e env | -m regex same username + password for every matching "login" cluster
+       ocs login --all | -e env | -s site | -m regex
+                                          same username + password for every matching "login" cluster
   -a, --all     all login-mode clusters
   -e env        only this environment (prefix, e.g. prod, stage)
+  -s site       only clusters of this site (comma list allowed)
   -m regex      only cluster names matching regex (like grep -iE)
 Logins are kept for this terminal session only (ocs logout / ocs logout -a).
 EOF
 }
 
-_ocs_login() { # [cluster] | [--all] [-e env] [-m regex]
-    local i name q='' all=0 envf='' pat=''
+_ocs_login() { # [cluster] | [--all] [-e env] [-s site] [-m regex]
+    local i name q='' all=0 envf='' pat='' sitef=''
     while (($#)); do
         case $1 in
             -a | --all) all=1 ;;
             -e | --env) envf=${2:-}; [[ -n $envf ]] || { _ocs_err "-e needs an environment"; return 2; }; shift ;;
+            -s | --site) sitef=${2:-}; [[ -n $sitef ]] || { _ocs_err "-s needs a site"; return 2; }; shift ;;
             -m | --match) pat=${2:-}; [[ -n $pat ]] || { _ocs_err "-m needs a pattern"; return 2; }; shift ;;
             -h | --help) _ocs_login_usage; return 0 ;;
             -*) _ocs_login_usage >&2; return 2 ;;
@@ -644,9 +774,9 @@ _ocs_login() { # [cluster] | [--all] [-e env] [-m regex]
     done
     _ocs_load || return 1
     command -v oc >/dev/null 2>&1 || { _ocs_err "oc not found in PATH"; return 1; }
-    if ((all)) || [[ -n $envf || -n $pat ]]; then
-        [[ -z $q ]] || { _ocs_err "give either a cluster name or --all / -e / -m"; return 2; }
-        _ocs_login_many "$envf" "$pat"
+    if ((all)) || [[ -n $envf || -n $pat || -n $sitef ]]; then
+        [[ -z $q ]] || { _ocs_err "give either a cluster name or --all / -e / -s / -m"; return 2; }
+        _ocs_login_many "$envf" "$pat" "$sitef"
         return
     fi
 
@@ -676,16 +806,15 @@ _ocs_login() { # [cluster] | [--all] [-e env] [-m regex]
 }
 
 # one username + password for many login-mode clusters (filters like `ocs each`)
-_ocs_login_many() { # env-prefix regex
+_ocs_login_many() { # env-prefix regex site
     local envf=$1 pat=$2 i u pw ok=0 sel=() fails=() skipped=() reason
-    if [[ -n $pat ]]; then _ocs_filter "$pat" || return 1; fi
+    _ocs_filters "$pat" "$envf" "${3:-}" || return 1
     for i in "${!_OCS_N[@]}"; do
-        [[ -z $envf || ${_OCS_E[i],,} == "${envf,,}"* ]] || continue
         [[ -z ${_OCS_K[i]} ]] || { skipped+=("${_OCS_N[i]}"); continue; }
         sel+=("$i")
     done
     if ((${#sel[@]} == 0)); then
-        _ocs_err "no login-mode cluster matches${envf:+ env=$envf}${pat:+ -m $pat}${skipped:+ (static kubeconfig: ${skipped[*]})}"
+        _ocs_err "no login-mode cluster matches${envf:+ env=$envf}${3:+ site=$3}${pat:+ -m $pat}${skipped:+ (static kubeconfig: ${skipped[*]})}"
         return 1
     fi
     _ocs_widths
@@ -816,8 +945,10 @@ _ocs_ns() { # [namespace]
 _ocs_list() {
     local i cred
     _ocs_load || return 1
-    if [[ -n ${_OCS_M:-} ]]; then _ocs_filter "$_OCS_M" || return 1; fi
+    _ocs_filters "${_OCS_M:-}" "${_OCS_FE:-}" "${_OCS_FS:-}" || return 1
     _ocs_widths
+    _ocs_hdr ls
+    printf '%s%s%s\n' "$_oc_d" "$REPLY" "$_oc_0"
     for i in "${!_OCS_N[@]}"; do
         _ocs_src_kc "$i"
         # literal padding: printf widths count bytes, not characters, in the C locale
@@ -827,7 +958,7 @@ _ocs_list() {
                     else cred="${_oc_r}✗ no kc  ${_oc_0}"; fi ;;
             *) cred="${_oc_y}↪ login  ${_oc_0}" ;;
         esac
-        _ocs_line "$i" "$cred"
+        _ocs_line "$i" "$cred  $(printf '%-6s' "${_OCS_B[i]:--}")"
         printf '%s\n' "$REPLY"
     done
     printf '%s  config: %s %s%s\n' "$_oc_d" "$OCS_SYSTEM_CONFIG" "$OCS_USER_CONFIG" "$_oc_0"
@@ -932,17 +1063,22 @@ _ocs_probe() { # timeout
 }
 
 # column header matching _ocs_line (mark, badge, name, host[, status cells], description) -> REPLY
-_ocs_hdr() { # with-status-columns(0|1)
+_ocs_hdr() { # 0: plain | 1: status columns | ls: credentials + backup time
     local cells=''
-    ((${1:-0})) && printf -v cells '%-9s  %-9s  %-22s  %-8s  ' API:6443 OAUTH:443 USER VERSION
+    case ${1:-0} in
+        1) printf -v cells '%-9s  %-9s  %-22s  %-8s  ' API:6443 OAUTH:443 USER VERSION ;;
+        ls) printf -v cells '%-9s  %-6s  ' CREDS BACKUP ;;
+    esac
     # coloured badges are " PROD ", plain ones "[PROD]": the label starts one column in
-    printf -v REPLY '  %-*s %-*s  %-*s  %s%s' $((_OCS_EW + 2)) " ENV" "$_OCS_NW" NAME "$_OCS_HW" "API HOST" "$cells" DESCRIPTION
+    local site=''
+    ((_OCS_SW)) && printf -v site '%-*s  ' "$_OCS_SW" SITE
+    printf -v REPLY '  %-*s %-*s  %s%-*s  %s%s' $((_OCS_EW + 2)) " ENV" "$_OCS_NW" NAME "$site" "$_OCS_HW" "API HOST" "$cells" DESCRIPTION
 }
 
 _ocs_status() {
     local i
     _ocs_load || return 1
-    if [[ -n ${_OCS_M:-} ]]; then _ocs_filter "$_OCS_M" || return 1; fi
+    _ocs_filters "${_OCS_M:-}" "${_OCS_FE:-}" "${_OCS_FS:-}" || return 1
     command -v curl >/dev/null 2>&1 || { _ocs_err "curl not found"; return 1; }
     _ocs_info "checking ${#_OCS_N[@]} clusters (timeout ${OCS_TIMEOUT}s)…"
     _ocs_probe "$OCS_TIMEOUT"
@@ -984,11 +1120,12 @@ _ocs_run() { # name [--] cmd...
     _ocs_run_idx "$i" "$@"
 }
 
-_ocs_each() { # [-e env] [-m glob] [-y] [--] cmd...
-    local envf='' pat='' yes=0 i rc fails=() sel=() prods=()
+_ocs_each() { # [-e env] [-s site] [-m regex] [-y] [--] cmd...
+    local envf='' pat='' sitef='' yes=0 i rc fails=() sel=() prods=()
     while (($#)); do
         case $1 in
             -e | --env)   envf=$2; shift 2 ;;
+            -s | --site)  sitef=$2; shift 2 ;;
             -m | --match) pat=$2; shift 2 ;;
             -y | --yes)   yes=1; shift ;;
             --) shift; break ;;
@@ -996,11 +1133,10 @@ _ocs_each() { # [-e env] [-m glob] [-y] [--] cmd...
             *) break ;;
         esac
     done
-    (($#)) || { _ocs_err "usage: ocs each [-e env] [-m glob] [-y] [--] <command...>"; return 2; }
+    (($#)) || { _ocs_err "usage: ocs each [-e env] [-s site] [-m regex] [-y] [--] <command...>"; return 2; }
     _ocs_load || return 1
-    if [[ -n $pat ]]; then _ocs_filter "$pat" || return 1; fi
+    _ocs_filters "$pat" "$envf" "$sitef" || return 1
     for i in "${!_OCS_N[@]}"; do
-        [[ -z $envf || ${_OCS_E[i],,} == "${envf,,}"* ]] || continue
         _ocs_src_kc "$i"
         [[ -r $REPLY ]] || { _ocs_warn "skip ${_OCS_N[i]}: no credentials"; continue; }
         sel+=("$i")
@@ -1356,8 +1492,8 @@ hosts:
 EOF
 }
 
-_ocs_init() { # name [--dirs-only] [--method ipi|upi|assisted|sno] [--version x.y.z] [--env e] [--domain d] [--desc text]
-    local name='' m=ipi ver='' env=dev dom=example.com desc='' d sub pub dirs=0 made=()
+_ocs_init() { # name [--dirs-only] [--method ...] [--version x.y.z] [--env e] [--domain d] [--desc text] [--site s] [--backup HH:MM]
+    local name='' m=ipi ver='' env=dev dom=example.com desc='' d sub pub dirs=0 made=() site='' bkt=''
     while (($#)); do
         case $1 in
             --dirs-only | -d) dirs=1 ;;
@@ -1366,13 +1502,15 @@ _ocs_init() { # name [--dirs-only] [--method ipi|upi|assisted|sno] [--version x.
             --env | -e) env=$2; shift ;;
             --domain) dom=$2; shift ;;
             --desc) desc=$2; shift ;;
+            --site) site=$2; shift ;;
+            --backup) bkt=$2; shift ;;
             -*) _ocs_err "unknown option $1"; return 2 ;;
             *) name=$1 ;;
         esac
         shift
     done
     [[ $name =~ ^[a-z0-9]([a-z0-9-]*[a-z0-9])?$ ]] || {
-        _ocs_err "usage: ocs init <name> [--dirs-only] [--method ipi|upi|assisted|sno] [--version x.y.z] [--env prod] [--domain example.com] [--desc text]"
+        _ocs_err "usage: ocs init <name> [--dirs-only] [--method ipi|upi|assisted|sno] [--version x.y.z] [--env prod] [--domain example.com] [--desc text] [--site s] [--backup HH:MM]"
         _ocs_err "name must be a DNS label (lowercase letters, digits, -)"; return 2; }
     case $m in ipi | upi | assisted | sno) ;; *) _ocs_err "method must be ipi, upi, assisted or sno"; return 2 ;; esac
     [[ -z $ver || $ver =~ ^[0-9]+\.[0-9]+\.[0-9]+ ]] || { _ocs_err "bad version '$ver'"; return 2; }
@@ -1446,7 +1584,7 @@ EOF
      3. tools  ocs tools ${ver:-<version>} $([[ $m == ipi ]] && echo "--baremetal $name") --use $name
      4.        ocs prepare $name
    clusters.conf line (ocs edit -s), kubeconfig column empty = $d/auth/kubeconfig:
-     $name | $env | https://api.$name.$dom:6443 | | ${desc:-$m cluster}
+     $name | ${site} | $env | https://api.$name.$dom:6443 | | | ${desc:-$m cluster} | ${bkt}
 EOF
 }
 
@@ -1747,16 +1885,72 @@ _ocs_apply() { # [-y] [path...]   paths relative to <cluster>/manifests
 }
 
 # ------------------------------------------------------------------- backup ---
+#
+# Scheduled etcd backups: clusters.conf columns "site" and "backup" (HH:MM) per cluster.
+# A bastion runs `ocs backup etcd --due -s <site>` from ocs-etcd-backup.timer (set-timer):
+# a cluster is due when its time has passed today and there is no backup since that time.
+# Missed runs are caught up, failures retried up to OCS_BACKUP_RETRIES times a day.
+
+# /etc/ocs/backup.env (local per bastion, not synced): OCS_BACKUP_ROOT, OCS_BACKUP_KEEP, ...
+_ocs_backup_env() {
+    local f=${OCS_SYSTEM_CONFIG%/*}/backup.env line k
+    [[ -r $f ]] || return 0
+    while IFS= read -r line || [[ -n $line ]]; do
+        [[ $line =~ ^[[:space:]]*(OCS_BACKUP_[A-Z_]+)=[\"\']?([^\"\']*)[\"\']?[[:space:]]*$ ]] || continue
+        k=${BASH_REMATCH[1]}
+        # a value given on the command line / environment wins
+        [[ ${_OCS_BENV_CLI:-} == *"|$k|"* ]] && continue
+        printf -v "$k" '%s' "${BASH_REMATCH[2]}"
+    done <"$f"
+}
+
+_ocs_backup_base() { # index -> REPLY (folder holding the <timestamp> backup folders)
+    if [[ -n ${OCS_BACKUP_ROOT:-} ]]; then REPLY=$OCS_BACKUP_ROOT/${_OCS_N[$1]}/etcd; else REPLY=${_OCS_R[$1]}/backup/etcd; fi
+}
+
+_ocs_backup_last() { # index -> REPLY newest backup folder name (YYYYMMDD-HHMMSS[-n]) or ''
+    local b
+    _ocs_backup_base "$1"; b=$REPLY
+    REPLY=$(cd "$b" 2>/dev/null && ls -1d [0-9]*-[0-9]* 2>/dev/null | sort -V | tail -1)
+}
+
+_ocs_backup_tries() { # name [inc|reset] -> REPLY attempts today
+    local f=$OCS_BACKUP_STATE/tries.$1 day cnt=0 d
+    printf -v day '%(%Y%m%d)T' -1
+    if [[ -r $f ]]; then
+        read -r d cnt <"$f"
+        [[ $d == "$day" && $cnt =~ ^[0-9]+$ ]] || cnt=0
+    fi
+    case ${2:-} in
+        inc) cnt=$((cnt + 1)) ;;
+        reset) cnt=0 ;;
+    esac
+    if [[ -n ${2:-} ]]; then
+        { mkdir -p "$OCS_BACKUP_STATE" && printf '%s %s\n' "$day" "$cnt" >"$f"; } 2>/dev/null
+    fi
+    REPLY=$cnt
+}
+
+# scheduled time passed today and no backup since then -> 0
+_ocs_backup_due() { # index
+    local bt=${_OCS_B[$1]} day hm
+    [[ -n $bt && -n ${_OCS_R[$1]} ]] || return 1
+    printf -v day '%(%Y%m%d)T' -1
+    printf -v hm '%(%H%M)T' -1
+    ((10#$hm >= 10#${bt/:/})) || return 1
+    _ocs_backup_last "$1"
+    [[ $REPLY < "$day-${bt/:/}00" ]]
+}
 
 _ocs_backup_etcd_one() { # index
     local i=$1 name=${_OCS_N[$1]} d=${_OCS_R[$1]} src tmpkc key base ts dest m ip rdir rc=0 n
-    [[ -n $d ]] || { _ocs_warn "$name: no cluster folder, skipped"; return 2; }
-    _ocs_src_kc "$i"; src=$REPLY
-    [[ $_OCS_SRC != none && -r $src ]] || { _ocs_warn "$name: no credentials (static kubeconfig needed for automatic backups), skipped"; return 2; }
-    _ocs_keyfile "$d" || { _ocs_warn "$name: no ssh key, skipped"; return 2; }
+    [[ -n $d ]] || { _ocs_warn "$name: no cluster folder ($OCS_ROOT/$name), skipped"; return 2; }
+    # always the cluster's own installer kubeconfig, never a personal login
+    src=$d/auth/kubeconfig
+    [[ -r $src ]] || { _ocs_err "$name: $src missing or not readable"; return 1; }
+    _ocs_keyfile "$d" || { _ocs_err "$name: no ssh key in $d/ssh"; return 1; }
     key=$REPLY
-    base=${OCS_BACKUP_ROOT:+$OCS_BACKUP_ROOT/$name}
-    base=${base:-$d/backup}/etcd
+    _ocs_backup_base "$i"; base=$REPLY
     mkdir -p "$base" 2>/dev/null && [[ -w $base ]] || { _ocs_err "$name: backup folder not writable: $base"; return 1; }
 
     tmpkc=$(mktemp) || return 1
@@ -1767,7 +1961,7 @@ _ocs_backup_etcd_one() { # index
     rm -f -- "$tmpkc"
     ip=''
     for n in "${!_NODE_N[@]}"; do [[ ${_NODE_S[n]} == Ready ]] && { ip=${_NODE_IP[n]}; m=${_NODE_N[n]}; break; }; done
-    [[ -n $ip ]] || { _ocs_err "$name: no Ready control-plane node found"; return 1; }
+    [[ -n $ip ]] || { _ocs_err "$name: no Ready control-plane node found (API reachable? kubeconfig valid?)"; return 1; }
 
     printf -v ts '%(%Y%m%d-%H%M%S)T' -1
     # never reuse an existing backup folder (two runs within the same second)
@@ -1803,15 +1997,47 @@ _ocs_backup_etcd_one() { # index
     _ocs_ok "$name: $(du -sh "$dest" 2>/dev/null | cut -f1) in $dest (kept: $(cd "$base" && ls -1d [0-9]*-[0-9]* | wc -l)/$OCS_BACKUP_KEEP)"
 }
 
-_ocs_backup() { # etcd [cluster | --all] [--keep N]
-    local what=${1:-} q='' all=0 i rc fails=() ok=0
-    [[ $what == etcd ]] || { _ocs_err "usage: ocs backup etcd [cluster | --all] [--keep N]"; return 2; }
+_ocs_backup_usage() {
+    cat <<EOF
+usage: ocs backup etcd [cluster]                              one cluster (default: current / picker)
+       ocs backup etcd --all | -s site | -e env | -m regex    all matching clusters, one after the other
+       ocs backup etcd --due -s site                          clusters whose "backup" time has passed today
+       ocs backup etcd set-timer -s site [--tick MIN]         scheduled backups of a site on this bastion
+       ocs backup etcd unset-timer                            remove the timer of this bastion
+       ocs backup etcd status [-s site]                       schedule, last backup, today's state
+  options : --keep N (default $OCS_BACKUP_KEEP)      aliases: ocs etcd backup ... / ocs etcdbackup ...
+  schedule: clusters.conf columns "site" and "backup" (HH:MM); empty backup = no scheduled backup
+  uses    : $OCS_ROOT/<cluster>/auth/kubeconfig + ssh/ key    settings: ${OCS_SYSTEM_CONFIG%/*}/backup.env
+EOF
+}
+
+_ocs_backup() { # etcd ...
+    local what=${1:-} q='' all=0 due=0 i rc fails=() ok=0 sel=() pat='' envf='' sitef='' cnt
+    [[ $what == etcd ]] || { _ocs_backup_usage >&2; return 2; }
     shift
+    _OCS_BENV_CLI=''
+    _ocs_backup_env
+    case ${1:-} in
+        set-timer | unset-timer)
+            if ((EUID != 0)); then
+                command -v sudo >/dev/null 2>&1 || { _ocs_err "run as root"; return 1; }
+                sudo -- "$_OCS_SELF" backup etcd "$@"
+                return
+            fi
+            if [[ $1 == set-timer ]]; then shift; _ocs_backup_set_timer "$@"; else _ocs_backup_unset_timer; fi
+            return ;;
+        status) shift; _ocs_backup_status "$@"; return ;;
+        -h | --help | help) _ocs_backup_usage; return 0 ;;
+    esac
     while (($#)); do
         case $1 in
             --all | -a) all=1 ;;
-            --keep) OCS_BACKUP_KEEP=$2; shift ;;
-            -*) _ocs_err "unknown option $1"; return 2 ;;
+            --due) due=1 ;;
+            -s | --site) sitef=${2:-}; shift ;;
+            -e | --env) envf=${2:-}; shift ;;
+            -m | --match) pat=${2:-}; shift ;;
+            --keep) OCS_BACKUP_KEEP=${2:-}; shift ;;
+            -*) _ocs_backup_usage >&2; return 2 ;;
             *) q=$1 ;;
         esac
         shift
@@ -1819,19 +2045,171 @@ _ocs_backup() { # etcd [cluster | --all] [--keep N]
     [[ $OCS_BACKUP_KEEP =~ ^[0-9]+$ ]] && ((OCS_BACKUP_KEEP > 0)) || { _ocs_err "--keep must be > 0"; return 2; }
     command -v ssh >/dev/null 2>&1 || { _ocs_err "ssh not found"; return 1; }
     _ocs_load || return 1
-    if ((all)); then
+
+    if ((due)); then
+        # the timer of a bastion only ever handles its own site
+        [[ -n $sitef ]] || { _ocs_err "--due needs -s <site>"; return 2; }
+        _ocs_filters "$pat" "$envf" "$sitef" || return 1
         for i in "${!_OCS_N[@]}"; do
-            [[ -n ${_OCS_R[i]} ]] || continue
-            _ocs_backup_etcd_one "$i"; rc=$?
-            ((rc == 0)) && ((ok++))
-            ((rc == 1)) && fails+=("${_OCS_N[i]}")
+            _ocs_backup_due "$i" || continue
+            _ocs_backup_tries "${_OCS_N[i]}"
+            ((REPLY >= OCS_BACKUP_RETRIES)) && continue
+            sel+=("$i")
         done
-        if ((${#fails[@]})); then _ocs_err "etcd backup failed: ${fails[*]}"; return 1; fi
-        _ocs_ok "etcd backups done: $ok cluster(s)"
+        ((${#sel[@]})) || return 0
+    elif ((all)) || [[ -n $pat || -n $envf || -n $sitef ]]; then
+        [[ -z $q ]] || { _ocs_err "give either a cluster name or --all / -s / -e / -m"; return 2; }
+        _ocs_filters "$pat" "$envf" "$sitef" || return 1
+        for i in "${!_OCS_N[@]}"; do
+            if [[ -n ${_OCS_R[i]} ]]; then sel+=("$i"); else _ocs_warn "${_OCS_N[i]}: no cluster folder, skipped"; fi
+        done
+        ((${#sel[@]})) || { _ocs_err "no matching cluster has a folder in $OCS_ROOT"; return 1; }
+    else
+        _ocs_target "$q" || return 1
+        sel=("$REPLY")
+    fi
+
+    # one after the other: never several etcd backups at the same time
+    for i in "${sel[@]}"; do
+        _ocs_backup_etcd_one "$i"; rc=$?
+        if ((rc == 0)); then
+            ((ok++))
+            ((due)) && _ocs_backup_tries "${_OCS_N[i]}" reset
+        elif ((rc == 1)); then
+            fails+=("${_OCS_N[i]}")
+            if ((due)); then
+                _ocs_backup_tries "${_OCS_N[i]}" inc; cnt=$REPLY
+                if ((cnt >= OCS_BACKUP_RETRIES)); then
+                    _ocs_err "${_OCS_N[i]}: giving up for today after $cnt attempts"
+                else
+                    _ocs_warn "${_OCS_N[i]}: attempt $cnt/$OCS_BACKUP_RETRIES failed, retried next run"
+                fi
+            fi
+        fi
+    done
+    if ((${#fails[@]})); then _ocs_err "etcd backup failed: ${fails[*]}"; return 1; fi
+    ((${#sel[@]} > 1 || due)) && _ocs_ok "etcd backups done: $ok cluster(s)"
+    return 0
+}
+
+_ocs_backup_timer_site() { # -> REPLY site of this bastion's timer ('' if none)
+    REPLY=$(sed -n 's/^ExecStart=.* --due -s \([^ ]*\).*/\1/p' /etc/systemd/system/ocs-etcd-backup.service 2>/dev/null | head -1)
+}
+
+_ocs_backup_set_timer() { # -s site [--tick MIN]
+    local site='' tick=${OCS_BACKUP_TICK:-10} u=/etc/systemd/system bin i cnt=0 none=()
+    while (($#)); do
+        case $1 in
+            -s | --site) site=${2:-}; shift ;;
+            --tick) tick=${2:-}; shift ;;
+            *) _ocs_backup_usage >&2; return 2 ;;
+        esac
+        shift
+    done
+    [[ $site =~ ^[A-Za-z0-9._,-]+$ ]] || { _ocs_err "usage: ocs backup etcd set-timer -s <site> [--tick MIN]"; return 2; }
+    [[ $tick =~ ^[0-9]+$ ]] && ((tick >= 1 && tick <= 60)) || { _ocs_err "--tick: minutes 1-60"; return 2; }
+    _ocs_load || return 1
+    _ocs_filters '' '' "$site" || { _ocs_err "set the site column in clusters.conf first (ocs edit -s)"; return 1; }
+    for i in "${!_OCS_N[@]}"; do
+        if [[ -n ${_OCS_B[i]} ]]; then ((cnt++)); else none+=("${_OCS_N[i]}"); fi
+    done
+    bin=$(command -v ocs 2>/dev/null || echo /usr/local/bin/ocs)
+    [[ $bin == /* ]] || bin=/usr/local/bin/ocs
+    if [[ ! -d $u ]]; then
+        _ocs_warn "no systemd: add a cron entry instead:  */$tick * * * * root $bin backup etcd --due -s $site"
         return 0
     fi
-    _ocs_target "$q" || return 1
-    _ocs_backup_etcd_one "$REPLY"
+    cat >"$u/ocs-etcd-backup.service" <<UNITEOF
+[Unit]
+Description=ocs: scheduled etcd backups of site $site
+Wants=network-online.target
+After=network-online.target
+
+[Service]
+Type=oneshot
+Environment=HOME=/root NO_COLOR=1
+EnvironmentFile=-${OCS_SYSTEM_CONFIG%/*}/backup.env
+ExecStart=$bin backup etcd --due -s $site
+Nice=10
+UNITEOF
+    cat >"$u/ocs-etcd-backup.timer" <<UNITEOF
+[Unit]
+Description=ocs etcd backup check every $tick min (site $site)
+
+[Timer]
+OnBootSec=3min
+OnUnitActiveSec=${tick}min
+AccuracySec=30s
+Persistent=true
+
+[Install]
+WantedBy=timers.target
+UNITEOF
+    if [[ -d /run/systemd/system ]]; then
+        if systemctl daemon-reload && systemctl enable ocs-etcd-backup.timer >/dev/null 2>&1 && systemctl restart ocs-etcd-backup.timer; then
+            _ocs_ok "ocs-etcd-backup.timer: site $site, checked every $tick min"
+        else
+            _ocs_warn "could not enable ocs-etcd-backup.timer"
+        fi
+    else
+        _ocs_warn "systemd not running: units written to $u, timer not active"
+    fi
+    _ocs_info "$cnt cluster(s) of site $site have a backup time${none:+; without (manual only): ${none[*]}}"
+    _ocs_backup_status -s "$site"
+}
+
+_ocs_backup_unset_timer() {
+    local u=/etc/systemd/system
+    [[ -f $u/ocs-etcd-backup.timer ]] || { _ocs_info "no backup timer on this bastion"; return 0; }
+    systemctl disable --now ocs-etcd-backup.timer >/dev/null 2>&1
+    rm -f -- "$u/ocs-etcd-backup.timer" "$u/ocs-etcd-backup.service"
+    systemctl daemon-reload >/dev/null 2>&1
+    _ocs_ok "backup timer removed from this bastion"
+}
+
+_ocs_backup_status() { # [-s site]
+    local site='' tsite i last when state w=4 day hm
+    [[ ${1:-} == -s || ${1:-} == --site ]] && site=${2:-}
+    _ocs_backup_env
+    _ocs_backup_timer_site; tsite=$REPLY
+    if [[ -n $tsite ]]; then
+        printf '%s⎈ etcd backup%s  timer on this bastion: site %s%s%s' "$_oc_c" "$_oc_0" "$_oc_b" "$tsite" "$_oc_0"
+        [[ -d /run/systemd/system ]] && printf ', %s' "$(systemctl is-active ocs-etcd-backup.timer 2>/dev/null)"
+        printf '\n'
+    else
+        printf '%s⎈ etcd backup%s  %sno timer on this bastion (ocs backup etcd set-timer -s <site>)%s\n' "$_oc_c" "$_oc_0" "$_oc_d" "$_oc_0"
+    fi
+    site=${site:-$tsite}
+    _ocs_load || return 1
+    if [[ -n $site ]]; then _ocs_filters '' '' "$site" || return 1; fi
+    for i in "${!_OCS_N[@]}"; do ((${#_OCS_N[i]} > w)) && w=${#_OCS_N[i]}; done
+    printf -v day '%(%Y%m%d)T' -1
+    printf -v hm '%(%H%M)T' -1
+    printf '%s  %-*s  %-6s  %-6s  %-19s  %s%s\n' "$_oc_d" "$w" NAME SITE BACKUP "LAST BACKUP" TODAY "$_oc_0"
+    for i in "${!_OCS_N[@]}"; do
+        when=- last=''
+        if [[ -n ${_OCS_R[i]} ]]; then
+            _ocs_backup_last "$i"; last=$REPLY
+            [[ -n $last ]] && when="${last:0:4}-${last:4:2}-${last:6:2} ${last:9:2}:${last:11:2}:${last:13:2}"
+        fi
+        _ocs_backup_tries "${_OCS_N[i]}"
+        if [[ -z ${_OCS_R[i]} ]]; then
+            state="${_oc_d}no folder${_oc_0}"
+        elif [[ -z ${_OCS_B[i]} ]]; then
+            state="${_oc_d}not scheduled (manual only)${_oc_0}"
+        elif [[ ! $last < "$day-${_OCS_B[i]/:/}00" ]]; then
+            state="${_oc_g}✓ done${_oc_0}"
+        elif ((10#$hm < 10#${_OCS_B[i]/:/})); then
+            state="${_oc_c}planned ${_OCS_B[i]}${_oc_0}"
+        elif ((REPLY >= OCS_BACKUP_RETRIES)); then
+            state="${_oc_r}✗ failed ${REPLY}x, gave up for today${_oc_0}"
+        elif ((REPLY)); then
+            state="${_oc_r}✗ failed ${REPLY}x${_oc_0}, retry next run"
+        else
+            state="${_oc_y}due, next run${_oc_0}"
+        fi
+        printf '  %s%-*s%s  %-6s  %-6s  %-19s  %s\n' "$_oc_b" "$w" "${_OCS_N[i]}" "$_oc_0" "${_OCS_S[i]:--}" "${_OCS_B[i]:--}" "$when" "$state"
+    done
 }
 
 # ------------------------------------------------------------------ migrate ---
@@ -2590,7 +2968,7 @@ _ocs_template() {
     cat <<'EOF'
 # ocs cluster definitions
 #
-# name | env | api | kubeconfig | description
+# name | site | env | api | oauth | kubeconfig | description | backup
 #
 #   name        unique id, used as `ocs <name>` (letters, digits, . _ -)
 #   env         prod / stage / test / dev / lab ...  (prod => red badge + confirmation)
@@ -2600,14 +2978,18 @@ _ocs_template() {
 #               or "login" => no static credentials: switching or `ocs login` asks
 #               username + password; the login lives only in the current terminal session
 #   description free text
-#   oauth       optional 6th column: OAuth URL checked on 443 by `ocs status` / `ocs login`
+#   site        location of the cluster (ocs -s <site>, ocs backup etcd set-timer -s <site>)
+#   backup      daily etcd backup time HH:MM (24h); empty = no scheduled backup
+#   oauth       OAuth URL checked on 443 by `ocs status` / `ocs login`
 #               (default: https://oauth-openshift.apps.<cluster>.<domain>, derived from api)
+#   site, oauth and backup may stay empty (columns in this order; older orders are still read,
+#   ocs config convert rewrites them)
 #
 # /etc/ocs/clusters.conf is loaded first, ~/.config/ocs/clusters.conf overrides by name.
 
-# prod-ist  | prod  | https://api.prod-ist.example.com:6443  | ~/clusters/prod-ist/auth/kubeconfig | Production Istanbul
-# stage-01  | stage | https://api.stage-01.example.com:6443  | login                               | Staging
-# lab-sno   | lab   | https://api.lab-sno.example.com:6443   | /home/kni/lab-sno/auth/kubeconfig   | SNO lab
+# prod-ist | ist | prod  | https://api.prod-ist.example.com:6443 | |                                   | Production Istanbul | 01:30
+# stage-01 | ist | stage | https://api.stage-01.example.com:6443 | | login                             | Staging             |
+# lab-sno  | ank | lab   | https://api.lab-sno.example.com:6443  | | /home/kni/lab-sno/auth/kubeconfig | SNO lab             | 02:15
 EOF
 }
 
@@ -2627,23 +3009,25 @@ ${b}${c}⎈ ocs${z} ${d}v$OCS_VERSION — OpenShift Cluster Switcher${z}
 
   ${b}ocs${z}                       interactive cluster picker (API ready / user / version)
   ${b}ocs -m${z} <regex>            only clusters whose name matches (like grep -iE); one match switches directly
+  ${b}ocs -s${z} <site> | ${b}-e${z} <env>     picker limited to a site / environment (combinable with -m)
   ${b}ocs${z} <name>                switch (cluster name: exact, prefix or substring)
   ${b}ocs -${z}                     back to previous cluster
   ${b}ocs select${z} <name>         same, for names clashing with subcommands (alias: use)
-  ${b}ocs ls${z} [-m regex]         list clusters and credential state
-  ${b}ocs status${z} [-m regex]     API (6443), OAuth (443), identity and version of all clusters (parallel)
+  ${b}ocs ls${z} [-s site] [-e env] [-m regex]     list clusters, credentials, backup time
+  ${b}ocs status${z} [-s site] [-e env] [-m regex] API (6443), OAuth (443), identity and version (parallel)
   ${b}ocs current${z}               show active cluster, user, namespace
   ${b}ocs ns${z} [namespace]        switch namespace (picker if omitted)
   ${b}ocs login${z} [name]          login to a "login" cluster (asks username/password), this session only
-  ${b}ocs login${z} --all | -e env | -m regex
+  ${b}ocs login${z} --all | -s site | -e env | -m regex
                             one username/password for all matching "login" clusters
   ${b}ocs logout${z} [name | -a]    log out (token revoked) of one / all clusters
   ${b}ocs run${z} <name> -- cmd     run one command against a cluster without switching
-  ${b}ocs each${z} [-e env] [-m regex] [-y] -- cmd
+  ${b}ocs each${z} [-s site] [-e env] [-m regex] [-y] -- cmd
                             run a command on many clusters
   ${b}ocs shell${z} [name]          subshell bound to a cluster (exit to return)
   ${b}ocs off${z}                   deselect cluster in this shell
   ${b}ocs edit${z} [-s]             edit user (or -s system) config
+  ${b}ocs config convert${z} [file]  rewrite a clusters.conf in the current column order
 
   ${b}${c}cluster folders commands${z} ${d}($OCS_ROOT/<cluster>)${z}
   ${b}ocs init${z} <name> [--method ipi|upi|assisted|sno] [--version x.y.z] [--env e] [--domain d]
@@ -2658,8 +3042,10 @@ ${b}${c}⎈ ocs${z} ${d}v$OCS_VERSION — OpenShift Cluster Switcher${z}
                             oc/openshift-install per version; the cluster's bin/ is put first in PATH
   ${b}ocs ssh${z} [node] [cmd]        ssh core@node with the cluster key (picker if omitted)
   ${b}ocs apply${z} [-y] [path...]    diff + apply manifests/ (or given paths) to the current cluster
-  ${b}ocs backup etcd${z} [name|--all] [--keep N]
-                            etcd snapshot via a control-plane node (daily timer: ocs-etcd-backup.timer)
+  ${b}ocs backup etcd${z} [name | --all | -s site | -e env | -m regex] [--keep N]
+                            etcd snapshot via a control-plane node (cluster folder kubeconfig + ssh key)
+  ${b}ocs backup etcd set-timer${z} -s site | unset-timer | status
+                            scheduled backups of a site on this bastion ("backup" column, HH:MM)
   ${b}ocs fix-perms${z} [name|--all]  group-share a folder ($OCS_GROUP)
   ${b}ocs root-setup${z} [user]       create/repair $OCS_ROOT (group, git); adds [user] to $OCS_GROUP
   ${b}ocs join${z}                  add yourself to $OCS_GROUP (sudo) and activate it in this shell
@@ -2696,18 +3082,21 @@ ocs() {
     _ocs_colors
     _ocs_owner
     _ocs_session
-    local cmd=${1:-} _OCS_M=''
+    local cmd=${1:-} _OCS_M='' _OCS_FE='' _OCS_FS=''
     (($#)) && shift
     # `-m REGEX` before or after the command: ocs -m prod / ocs ls -m prod / ocs status -m ist
+    # filters before or after the command: ocs -s ist / ocs ls -e prod / ocs status -s ist -m ocp
     case $cmd in
-        -m | -m?* | --match | --match=*)
-            _ocs_opt_m "$cmd" "$@" || return
+        -m | -m?* | --match | --match=* | -e | --env | --env=* | -s | --site | --site=*)
+            _ocs_opts "$cmd" "$@" || return
             shift $((_OCS_SHIFT - 1))
             cmd=${1:-}
             (($#)) && shift
             ;;
-        ls | list | st | status)
-            _ocs_opt_m "$@" || return
+    esac
+    case $cmd in
+        '' | pick | menu | ls | list | st | status)
+            _ocs_opts "$@" || return
             shift "$_OCS_SHIFT"
             ;;
     esac
@@ -2736,7 +3125,7 @@ ocs() {
         each | all) _ocs_each "$@" ;;
         sh | shell) _ocs_shell "$@" ;;
         off | reset | unset) _ocs_off ;;
-        edit | config) _ocs_edit "$@" ;;
+        edit) _ocs_edit "$@" ;;
         help | -h | --help) _ocs_help ;;
         version | -v | --version) echo "ocs $OCS_VERSION ($_OCS_SELF)" ;;
         reload) _ocs_reload ;;
@@ -2751,6 +3140,13 @@ ocs() {
         ssh) _ocs_ssh "$@" ;;
         apply) _ocs_apply "$@" ;;
         backup) _ocs_backup "$@" ;;
+        etcd) [[ ${1:-} == backup ]] && shift; _ocs_backup etcd "$@" ;;
+        etcdbackup) _ocs_backup etcd "$@" ;;
+        config)
+            case ${1:-} in
+                convert) shift; _ocs_config_convert "$@" ;;
+                *) _ocs_edit "$@" ;;
+            esac ;;
         migrate) _ocs_migrate "$@" ;;
         fix-perms) _ocs_fix_perms "$@" ;;
         root-init) _ocs_root_init ;;
@@ -2971,7 +3367,7 @@ _ocs_prompt_install() {
 
 _ocs_complete() {
     local cur=${COMP_WORDS[COMP_CWORD]} prev=${COMP_WORDS[COMP_CWORD - 1]}
-    local cmds='-m select ls status current ns login logout run each shell off edit cd dir init prepare migrate tools ssh apply backup fix-perms history sync join reload version help'
+    local cmds='-m select ls status current ns login logout run each shell off edit cd dir init prepare migrate tools ssh apply backup fix-perms history sync etcdbackup join reload version help'
     _ocs_load quiet 2>/dev/null
     if ((COMP_CWORD == 1)); then
         mapfile -t COMPREPLY < <(compgen -W "$cmds ${_OCS_N[*]}" -- "$cur")
@@ -2983,6 +3379,8 @@ _ocs_complete() {
             login) mapfile -t COMPREPLY < <(compgen -W "--all -e -m ${_OCS_N[*]}" -- "$cur") ;;
             cd | dir | prepare | migrate | fix-perms | init) mapfile -t COMPREPLY < <(compgen -W "${_OCS_N[*]}" -- "$cur") ;;
             backup) mapfile -t COMPREPLY < <(compgen -W 'etcd' -- "$cur") ;;
+            etcd) mapfile -t COMPREPLY < <(compgen -W 'backup' -- "$cur") ;;
+            etcdbackup) mapfile -t COMPREPLY < <(compgen -W "set-timer unset-timer status --all --due -s -e -m ${_OCS_N[*]}" -- "$cur") ;;
             sync) mapfile -t COMPREPLY < <(compgen -W 'setup interval status conflicts --dry-run --force' -- "$cur") ;;
             ssh) _ocs_has_kctl && mapfile -t COMPREPLY < <(compgen -W "$(_ocs_kctl get nodes -o name --request-timeout=2s 2>/dev/null | sed 's#^node/##')" -- "$cur") ;;
             apply) [[ -n ${OCS_CLUSTER:-} && -d $OCS_ROOT/$OCS_CLUSTER/manifests ]] &&
