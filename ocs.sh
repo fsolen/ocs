@@ -1,7 +1,7 @@
 #!/usr/bin/env bash
 # shellcheck disable=SC2030,SC2031,SC2012,SC2029,SC2015,SC2001,SC2016
 #
-# ocs - OpenShift Cluster Switcher
+# ocs - OpenShift Cluster Supertool
 #
 # Source this file from ~/.bashrc (or /etc/profile.d) to get the `ocs` command.
 # Every shell gets its own KUBECONFIG, so terminals / people sharing the same
@@ -17,7 +17,7 @@ if [ -z "${BASH_VERSION:-}" ] || [ "${BASH_VERSINFO[0]}" -lt 4 ]; then
     return 1 2>/dev/null || exit 1
 fi
 
-OCS_VERSION="0.4.5"
+OCS_VERSION="0.5.0"
 _OCS_WARNED=${_OCS_WARNED:-}
 _OCS_SELF=$(readlink -f -- "${BASH_SOURCE[0]}" 2>/dev/null || printf '%s' "${BASH_SOURCE[0]}")
 _ocs_mtime() { stat -c %Y -- "$1" 2>/dev/null || stat -f %m -- "$1" 2>/dev/null; }
@@ -171,16 +171,13 @@ _ocs_conf_fields() { # line
     fi
 }
 
-# Rewrite a clusters.conf in the current column order (comments kept, aligned, backup copy).
-_ocs_config_convert() { # [file]
-    local f=${1:-$OCS_SYSTEM_CONFIG} line tmp n=0 i cw=(4 4 3 3 10 11 6)
+# Rewrite a clusters.conf in the current column order (comments kept, aligned, owner/mode kept,
+# backup copy <file>.bak-<timestamp>). Called by install.sh; does nothing when already current.
+_ocs_config_convert() { # file
+    local f=$1 line tmp n=0 i cw=(4 4 3 3 10 11 6)
     local -a rows=() kinds=()
     [[ -r $f ]] || { _ocs_err "cannot read $f"; return 1; }
-    if [[ ! -w $f ]]; then
-        command -v sudo >/dev/null 2>&1 || { _ocs_err "$f is not writable"; return 1; }
-        sudo -- "$_OCS_SELF" config convert "$f"
-        return
-    fi
+    [[ -w $f ]] || { _ocs_err "$f is not writable"; return 1; }
     while IFS= read -r line || [[ -n $line ]]; do
         _ocs_trim "$line"
         if [[ -z $REPLY || $REPLY == \#* ]]; then
@@ -192,7 +189,7 @@ _ocs_config_convert() { # [file]
         rows+=("$(printf '%s\x1f' "${_F[@]}")") kinds+=(r)
         for i in 0 1 2 3 4 5 6; do ((${#_F[i]} > cw[i])) && cw[i]=${#_F[i]}; done
     done <"$f"
-    ((n)) || { _ocs_ok "$f already uses the current column order"; return 0; }
+    ((n)) || { _ocs_ok "config $f: current column order"; return 0; }
     tmp=$(mktemp "$f.XXXX") || return 1
     for i in "${!rows[@]}"; do
         if [[ ${kinds[i]} == c ]]; then
@@ -211,8 +208,9 @@ _ocs_config_convert() { # [file]
     done | sed 's/[[:space:]]*$//' >"$tmp"
     cp -p -- "$f" "$f.bak-$(printf '%(%Y%m%d-%H%M%S)T' -1)" || { rm -f -- "$tmp"; return 1; }
     chmod --reference="$f" "$tmp" 2>/dev/null
+    chown --reference="$f" "$tmp" 2>/dev/null
     mv -f -- "$tmp" "$f" || return 1
-    _ocs_ok "$f: $n line(s) converted to: name | site | env | api | kubeconfig | description | backup (backup copy kept)"
+    _ocs_ok "config $f: $n line(s) converted to: name | site | env | api | kubeconfig | description | backup (copy: ${f##*/}.bak-*)"
 }
 
 _ocs_load() {
@@ -226,7 +224,7 @@ _ocs_load() {
             _ocs_conf_fields "$line"
             name=${_F[0]} site=${_F[1]} env=${_F[2]} api=${_F[3]} kc=${_F[4]} desc=${_F[5]} bt=${_F[6]}
             if ((_F_OLD)) && [[ -z $quiet && $_OCS_WARNED != *"|old:$f|"* ]]; then
-                _ocs_warn "${f}: old column order, convert with: ocs config convert"
+                _ocs_warn "${f}: old column order (still read); re-run install.sh to convert it"
                 _OCS_WARNED+="|old:$f|"
             fi
             _ocs_trim "$name"; name=$REPLY
@@ -2051,6 +2049,7 @@ _ocs_backup() { # etcd ...
     local what=${1:-} q='' all=0 due=0 i rc fails=() ok=0 sel=() pat='' envf='' sitef='' cnt
     [[ $what == etcd ]] || { _ocs_backup_usage >&2; return 2; }
     shift
+    _ocs_has_help "$@" && { _ocs_backup_usage; return 0; }
     _OCS_BENV_CLI=''
     _ocs_backup_env
     case ${1:-} in
@@ -2611,7 +2610,14 @@ usage: ocs sync [peer] [--dry-run] [--force] [-q]   two-way sync with the peer (
 EOF
 }
 
+_ocs_has_help() { # args...  -> 0 when -h / --help is among them
+    local a
+    for a; do [[ $a == -h || $a == --help ]] && return 0; done
+    return 1
+}
+
 _ocs_sync() {
+    _ocs_has_help "$@" && { _ocs_sync_usage; return 0; }
     _ocs_sync_env
     case ${1:-} in
         setup) shift; _ocs_sync_setup "$@" ;;
@@ -3019,13 +3025,14 @@ _ocs_template() {
 #
 #   site, kubeconfig and backup may stay empty, but keep every | separator.
 #   The OAuth address (443 check) is discovered from the API, like oc login does.
-#   Older column orders are still read; `ocs config convert` rewrites them.
+#   Older column orders are still read; install.sh rewrites them in this order.
 #
 # /etc/ocs/clusters.conf is loaded first, ~/.config/ocs/clusters.conf overrides by name.
 
-# prod-ist | ist | prod  | https://api.prod-ist.example.com:6443 |                                   | Production Istanbul | 01:30
-# stage-01 | ist | stage | https://api.stage-01.example.com:6443 | login                             | Staging             |
-# lab-sno  | ank | lab   | https://api.lab-sno.example.com:6443  | /home/kni/lab-sno/auth/kubeconfig | SNO lab             | 02:15
+# name     | site | env   | api                                   | kubeconfig                        | description         | backup
+# prod-ist | ist  | prod  | https://api.prod-ist.example.com:6443 |                                   | Production Istanbul | 01:30
+# stage-01 | ist  | stage | https://api.stage-01.example.com:6443 | login                             | Staging             |
+# lab-sno  | ank  | lab   | https://api.lab-sno.example.com:6443  | /home/kni/lab-sno/auth/kubeconfig | SNO lab             | 02:15
 EOF
 }
 
@@ -3038,10 +3045,218 @@ _ocs_edit() { # [-s|--system]
     "${VISUAL:-${EDITOR:-vi}}" "$f"
 }
 
+# Detailed usage of one command: ocs <command> --help  (aliases share the text of their command)
+_ocs_usage() { # command -> 0 when known
+    local root=$OCS_ROOT grp=$OCS_GROUP
+    case $1 in
+        login) _ocs_login_usage; return 0 ;;
+        history | hist) _ocs_history_usage; return 0 ;;
+        sync) _ocs_sync_usage; return 0 ;;
+        backup | etcd | etcdbackup) _ocs_backup_usage; return 0 ;;
+        help | -h | --help) _ocs_help; return 0 ;;
+    esac
+    case $1 in
+        '' | pick | menu) cat <<EOF
+usage: ocs [-m regex] [-s site] [-e env]
+  Interactive cluster picker: API ready state, logged-in user and version per cluster.
+  Type to filter by name, arrows / ctrl-n / ctrl-p to move, enter to switch, esc to cancel.
+  -m regex   only clusters whose name matches (like grep -iE); a single match switches directly
+  -s site    only clusters of this site (comma list allowed)
+  -e env     only this environment (prefix, e.g. prod, stage)
+  fzf is used when installed (OCS_FZF=0 forces the built-in picker).
+EOF
+        ;;
+        select | sel | use | sw | switch) cat <<EOF
+usage: ocs <name>
+       ocs select <name>            (aliases: sel, use, sw, switch)
+  Switch this shell to a cluster. <name> may be the exact name, a unique prefix or a unique
+  substring; several matches open the picker. Use "select" for names that clash with a command.
+  Production clusters ask for confirmation (OCS_CONFIRM_PROD=0 disables it).
+  ocs -        back to the previous cluster of this shell
+EOF
+        ;;
+        -) cat <<EOF
+usage: ocs -
+  Switch back to the previous cluster of this shell.
+EOF
+        ;;
+        ls | list) cat <<EOF
+usage: ocs ls [-s site] [-e env] [-m regex]      (alias: list)
+  List the defined clusters (no network access): name, site, environment, API host,
+  credentials (static kubeconfig / session login / login needed), description, backup time.
+  -s site    only clusters of this site (comma list allowed)
+  -e env     only this environment (prefix)
+  -m regex   only cluster names matching regex (like grep -iE)
+EOF
+        ;;
+        st | status) cat <<EOF
+usage: ocs status [-s site] [-e env] [-m regex]  (alias: st)
+  Check all (matching) clusters in parallel: API (6443 /readyz), OAuth (443 /healthz),
+  identity (oc whoami) and cluster version. Timeout per check: OCS_TIMEOUT (${OCS_TIMEOUT}s).
+  The OAuth address is discovered from the API (/.well-known/oauth-authorization-server).
+  -s site    only clusters of this site (comma list allowed)
+  -e env     only this environment (prefix)
+  -m regex   only cluster names matching regex (like grep -iE)
+EOF
+        ;;
+        cur | current | info) cat <<EOF
+usage: ocs current                  (aliases: cur, info)
+  Show the cluster of this shell: environment, API, user, namespace, KUBECONFIG,
+  cluster folder and the oc client in use.
+EOF
+        ;;
+        ns | project) cat <<EOF
+usage: ocs ns [namespace]           (alias: project)
+  Set the namespace of the current cluster for this shell; without an argument a picker
+  lists the projects / namespaces.
+EOF
+        ;;
+        logout) cat <<EOF
+usage: ocs logout [cluster | -a]
+  Log out of a "login" cluster of this terminal session (the token is revoked on the server).
+  cluster    cluster to log out of (default: the current cluster, else a picker)
+  -a, --all  every login of this session
+  Logins also end when the terminal closes (OCS_LOGOUT_ON_EXIT=1 revokes the tokens).
+EOF
+        ;;
+        run | exec) cat <<EOF
+usage: ocs run <cluster> [--] <command...>   (alias: exec)
+  Run one command against a cluster without switching this shell, e.g.
+    ocs run prod-ist -- oc get nodes
+EOF
+        ;;
+        each | all) cat <<EOF
+usage: ocs each [-s site] [-e env] [-m regex] [-y] [--] <command...>   (alias: all)
+  Run a command on every matching cluster that has credentials, one after the other.
+  -s site    only clusters of this site (comma list allowed)
+  -e env     only this environment (prefix)
+  -m regex   only cluster names matching regex (like grep -iE)
+  -y, --yes  no confirmation when production clusters are included
+  example:   ocs each -s ist -- oc get clusterversion
+EOF
+        ;;
+        sh | shell) cat <<EOF
+usage: ocs shell [cluster]          (alias: sh)
+  Start a bash subshell bound to a cluster (picker if omitted); exit returns to this shell
+  with its own cluster unchanged.
+EOF
+        ;;
+        off | reset | unset) cat <<EOF
+usage: ocs off                      (aliases: reset, unset)
+  Deselect the cluster in this shell (KUBECONFIG=/dev/null while OCS_GUARD=1).
+EOF
+        ;;
+        edit | config) cat <<EOF
+usage: ocs edit [-s]                (alias: config)
+  Open the cluster definitions in \$VISUAL / \$EDITOR (created from a template when missing).
+  default    user file   $OCS_USER_CONFIG
+  -s         system file $OCS_SYSTEM_CONFIG (needs write access: sudo ocs edit -s)
+  columns:   name | site | env | api | kubeconfig | description | backup
+EOF
+        ;;
+        version | -v | --version) cat <<EOF
+usage: ocs version
+  Print the installed version and the file this shell has loaded.
+EOF
+        ;;
+        reload) cat <<EOF
+usage: ocs reload
+  Reload ocs in this shell (done automatically on the next ocs command after an update).
+EOF
+        ;;
+        cd) cat <<EOF
+usage: ocs cd [cluster] [subdir]
+  cd into $root/<cluster>[/subdir] (default: the current cluster), e.g. ocs cd prod-ist auth
+EOF
+        ;;
+        dir) cat <<EOF
+usage: ocs dir [cluster]
+  Print the cluster folder $root/<cluster> (default: the current cluster).
+EOF
+        ;;
+        init) cat <<EOF
+usage: ocs init <name> [--method ipi|upi|assisted|sno] [--version x.y.z] [--env env]
+                [--domain domain] [--desc text] [--site site] [--backup HH:MM]
+       ocs init <name> --dirs-only
+  Create the cluster folder $root/<name>: folder skeleton, node ssh key and an
+  install-config template for the method; prints the matching clusters.conf line.
+  -t, --method    ipi (default), upi, assisted or sno
+  --version       OpenShift version (tools / templates)
+  -e, --env       environment for the suggested clusters.conf line (default dev)
+  --domain        base domain (default example.com)
+  --desc          description for the clusters.conf line
+  --site          site for the clusters.conf line
+  --backup        daily etcd backup time HH:MM for the clusters.conf line
+  -d, --dirs-only only the folders (no key, no templates); also completes an existing folder
+EOF
+        ;;
+        prepare) cat <<EOF
+usage: ocs prepare [cluster] [--manifests] [--force]
+  Render install/ + secrets/ of the cluster folder into workdir/ for openshift-install
+  (default: the current cluster) and print the next installer commands.
+  --manifests  copy install/openshift/*.yaml into workdir/openshift (after "create manifests")
+  --force      move an existing installation in workdir/ aside (workdir.<timestamp>)
+EOF
+        ;;
+        tools) cat <<EOF
+usage: ocs tools                                  list installed versions and their clusters
+       ocs tools <x.y.z> [--baremetal [cluster]] [--use cluster]
+  Download oc / kubectl / openshift-install of a version into $root/tools/<x.y.z>
+  (mirror: OCS_MIRROR). The bin/ of the selected cluster is put first in PATH.
+  --baremetal [cluster]  also extract openshift-baremetal-install (uses the cluster's pull secret)
+  --use cluster          link <cluster>/bin to this version
+EOF
+        ;;
+        ssh) cat <<EOF
+usage: ocs ssh [node] [ssh args / command...]
+  ssh core@<node> of the current cluster with the cluster key ($root/<cluster>/ssh).
+  [node] is a node name (exact, else substring) or an IP; without one a picker lists the nodes.
+  example: ocs ssh master-0 sudo crictl ps
+EOF
+        ;;
+        apply) cat <<EOF
+usage: ocs apply [-y] [path...]
+  Show "oc diff" and apply manifests to the current cluster: $root/<cluster>/manifests,
+  or the given files / folders (relative paths are taken from manifests/ first).
+  -y, --yes   apply without asking
+EOF
+        ;;
+        migrate) cat <<EOF
+usage: ocs migrate <cluster> <old-dir> [--ssh-key file] [--version x.y.z] [--apply | --link]
+  Copy an existing install folder (auth/, install-config, agent-config, manifests, ssh keys,
+  pull secret) into the cluster folder layout. Dry run by default: shows the plan.
+  --ssh-key file   node ssh key to copy into ssh/
+  --version x.y.z  OpenShift version of the cluster
+  --apply          copy the files
+  --link           copy, then replace <old-dir> by a symlink to the new folder
+EOF
+        ;;
+        fix-perms) cat <<EOF
+usage: ocs fix-perms [cluster | --all]
+  Repair group sharing of a cluster folder (default: the current cluster): group $grp,
+  folders 2770 (setgid), files group read/write, no access for others.
+  --all   every cluster folder plus tools/ and .git
+EOF
+        ;;
+        root-setup) cat <<EOF
+usage: ocs root-setup [user]        (runs itself through sudo)
+  Create or repair $root: group $grp, permissions, git repository and hooks.
+  [user] is added to $grp.
+EOF
+        ;;
+        join | join-group) cat <<EOF
+usage: ocs join                     (alias: join-group)
+  Add yourself to group $grp (sudo) and activate the group in this shell.
+EOF
+        ;;
+        *) return 1 ;;
+    esac
+}
+
 _ocs_help() {
     local b=$_oc_b c=$_oc_c d=$_oc_d z=$_oc_0
     cat >&2 <<EOF
-${b}${c}⎈ ocs${z} ${d}v$OCS_VERSION — OpenShift Cluster Switcher${z}
+${b}${c}⎈ ocs${z} ${d}v$OCS_VERSION — OpenShift Cluster Supertool${z}
 
   ${b}ocs${z}                       interactive cluster picker (API ready / user / version)
   ${b}ocs -m${z} <regex>            only clusters whose name matches (like grep -iE); one match switches directly
@@ -3063,10 +3278,10 @@ ${b}${c}⎈ ocs${z} ${d}v$OCS_VERSION — OpenShift Cluster Switcher${z}
   ${b}ocs shell${z} [name]          subshell bound to a cluster (exit to return)
   ${b}ocs off${z}                   deselect cluster in this shell
   ${b}ocs edit${z} [-s]             edit user (or -s system) config
-  ${b}ocs config convert${z} [file]  rewrite a clusters.conf in the current column order
 
   ${b}${c}cluster folders commands${z} ${d}($OCS_ROOT/<cluster>)${z}
   ${b}ocs init${z} <name> [--method ipi|upi|assisted|sno] [--version x.y.z] [--env e] [--domain d]
+           [--desc text] [--site s] [--backup HH:MM]
                             folder skeleton, node ssh key, install-config template
   ${b}ocs init${z} <name> --dirs-only folders only (no key / templates); also completes an existing folder
   ${b}ocs prepare${z} [name] [--manifests] [--force]
@@ -3092,6 +3307,11 @@ ${b}${c}⎈ ocs${z} ${d}v$OCS_VERSION — OpenShift Cluster Switcher${z}
   ${b}ocs version${z}               installed version and the file this shell has loaded
   ${b}ocs reload${z}                reload ocs in this shell (automatic after an update)
   ${b}ocs help${z}                  this help
+  ${b}ocs${z} <command> ${b}--help${z}      detailed usage of a command
+
+  ${d}aliases: select=sel/use/sw/switch  status=st  ls=list  current=cur/info  ns=project  run=exec
+           each=all  shell=sh  off=reset/unset  edit=config  history=hist  join=join-group
+           backup etcd = etcd backup = etcdbackup${z}
 
   ${d}config : $OCS_SYSTEM_CONFIG, $OCS_USER_CONFIG
   state  : $OCS_STATE_DIR   session: $OCS_RUNTIME_DIR/${OCS_SESSION:-<pid>}${z}
@@ -3130,6 +3350,11 @@ ocs() {
             (($#)) && shift
             ;;
     esac
+    # ocs <command> --help: detailed usage (only right after the command, so that
+    # "ocs run x -- oc --help" and "ocs ssh node cmd --help" still reach the command)
+    if [[ ${1:-} == -h || ${1:-} == --help ]] && _ocs_usage "$cmd"; then
+        return 0
+    fi
     case $cmd in
         '' | pick | menu | ls | list | st | status)
             _ocs_opts "$@" || return
@@ -3140,7 +3365,7 @@ ocs() {
     # secure_path usually lacks /usr/local/bin, so the library is called by its full path)
     case $cmd in
         sync | root-setup)
-            if ((EUID != 0)); then
+            if ((EUID != 0)) && ! _ocs_has_help "$@"; then
                 command -v sudo >/dev/null 2>&1 || { _ocs_err "ocs $cmd must run as root"; return 1; }
                 sudo -- "$_OCS_SELF" "$cmd" "$@"
                 return
@@ -3161,7 +3386,7 @@ ocs() {
         each | all) _ocs_each "$@" ;;
         sh | shell) _ocs_shell "$@" ;;
         off | reset | unset) _ocs_off ;;
-        edit) _ocs_edit "$@" ;;
+        edit | config) _ocs_edit "$@" ;;
         help | -h | --help) _ocs_help ;;
         version | -v | --version) echo "ocs $OCS_VERSION ($_OCS_SELF)" ;;
         reload) _ocs_reload ;;
@@ -3178,11 +3403,7 @@ ocs() {
         backup) _ocs_backup "$@" ;;
         etcd) [[ ${1:-} == backup ]] && shift; _ocs_backup etcd "$@" ;;
         etcdbackup) _ocs_backup etcd "$@" ;;
-        config)
-            case ${1:-} in
-                convert) shift; _ocs_config_convert "$@" ;;
-                *) _ocs_edit "$@" ;;
-            esac ;;
+
         migrate) _ocs_migrate "$@" ;;
         fix-perms) _ocs_fix_perms "$@" ;;
         root-init) _ocs_root_init ;;
@@ -3403,7 +3624,7 @@ _ocs_prompt_install() {
 
 _ocs_complete() {
     local cur=${COMP_WORDS[COMP_CWORD]} prev=${COMP_WORDS[COMP_CWORD - 1]}
-    local cmds='-m select ls status current ns login logout run each shell off edit cd dir init prepare migrate tools ssh apply backup fix-perms history sync etcdbackup join reload version help'
+    local cmds='-m -s -e select ls status current ns login logout run each shell off edit cd dir init prepare migrate tools ssh apply backup fix-perms root-setup history sync etcdbackup join reload version help'
     _ocs_load quiet 2>/dev/null
     if ((COMP_CWORD == 1)); then
         mapfile -t COMPREPLY < <(compgen -W "$cmds ${_OCS_N[*]}" -- "$cur")
@@ -3412,7 +3633,8 @@ _ocs_complete() {
             select | sel | use | sw | switch | run | exec | sh | shell)
                 mapfile -t COMPREPLY < <(compgen -W "${_OCS_N[*]}" -- "$cur") ;;
             logout) mapfile -t COMPREPLY < <(compgen -W "-a ${_OCS_N[*]}" -- "$cur") ;;
-            login) mapfile -t COMPREPLY < <(compgen -W "--all -e -m ${_OCS_N[*]}" -- "$cur") ;;
+            login) mapfile -t COMPREPLY < <(compgen -W "--all -s -e -m --help ${_OCS_N[*]}" -- "$cur") ;;
+            ls | list | st | status) mapfile -t COMPREPLY < <(compgen -W '-s -e -m --help' -- "$cur") ;;
             cd | dir | prepare | migrate | fix-perms | init) mapfile -t COMPREPLY < <(compgen -W "${_OCS_N[*]}" -- "$cur") ;;
             backup) mapfile -t COMPREPLY < <(compgen -W 'etcd' -- "$cur") ;;
             etcd) mapfile -t COMPREPLY < <(compgen -W 'backup' -- "$cur") ;;
@@ -3421,8 +3643,9 @@ _ocs_complete() {
             ssh) _ocs_has_kctl && mapfile -t COMPREPLY < <(compgen -W "$(_ocs_kctl get nodes -o name --request-timeout=2s 2>/dev/null | sed 's#^node/##')" -- "$cur") ;;
             apply) [[ -n ${OCS_CLUSTER:-} && -d $OCS_ROOT/$OCS_CLUSTER/manifests ]] &&
                 mapfile -t COMPREPLY < <(cd "$OCS_ROOT/$OCS_CLUSTER/manifests" && compgen -f -- "$cur") ;;
-            each | all) mapfile -t COMPREPLY < <(compgen -W '-e -m -y --' -- "$cur") ;;
-            edit) mapfile -t COMPREPLY < <(compgen -W '-s' -- "$cur") ;;
+            each | all) mapfile -t COMPREPLY < <(compgen -W '-s -e -m -y -- --help' -- "$cur") ;;
+            edit | config) mapfile -t COMPREPLY < <(compgen -W '-s --help' -- "$cur") ;;
+            *) [[ $cur == -* ]] && mapfile -t COMPREPLY < <(compgen -W '--help' -- "$cur") ;;
         esac
     elif [[ ${COMP_WORDS[1]} == run || ${COMP_WORDS[1]} == each ]]; then
         mapfile -t COMPREPLY < <(compgen -c -- "$cur")

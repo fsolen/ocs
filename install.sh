@@ -6,7 +6,8 @@
 #   ./install.sh -u [-s]    uninstall
 #
 # Everything is (re)installed and repaired except configs: /etc/ocs/clusters.conf, /etc/ocs/backup.env
-# and ~/.config/ocs/clusters.conf are only created when missing. Cluster folders are never touched,
+# and ~/.config/ocs/clusters.conf are only created when missing. A clusters.conf in an older column
+# order is rewritten in the current one (only when needed, copy kept as clusters.conf.bak-<timestamp>). Cluster folders are never touched,
 # except for group/permission repairs of the root.
 #
 # System install also prepares the cluster folder root (OCS_ROOT, default /opt/openshift) shared by
@@ -17,7 +18,9 @@ set -euo pipefail
 SRC_DIR="$(cd "$(dirname "${BASH_SOURCE[0]}")" && pwd -P)"
 MODE=user
 ACTION=install
-MARK='# ocs - OpenShift Cluster Switcher'
+MARK='# ocs - OpenShift Cluster Supertool'
+# marker of older versions, still removed from rc files
+OLD_MARK='# ocs - OpenShift Cluster Switcher'
 
 while (($#)); do
     case $1 in
@@ -54,9 +57,9 @@ SOURCE_LINE="[ -n \"\${BASH_VERSION:-}\" ] && [ -n \"\${PS1:-}\" ] && [ -r $LIB 
 strip_hook() { # file
     local f=$1 tmp
     [[ -f $f ]] || return 0
-    grep -qE "ocs/ocs\.sh|^$MARK\$" "$f" || return 0
+    grep -qE "ocs/ocs\.sh|^$MARK\$|^$OLD_MARK\$" "$f" || return 0
     tmp=$(mktemp)
-    grep -vE "ocs/ocs\.sh|^$MARK\$" "$f" >"$tmp" || true
+    grep -vE "ocs/ocs\.sh|^$MARK\$|^$OLD_MARK\$" "$f" >"$tmp" || true
     cat "$tmp" >"$f"
     rm -f "$tmp"
 }
@@ -66,6 +69,13 @@ force_link() { # target link
     [[ -L $2 && $(readlink "$2") == "$1" ]] && return 1
     rm -rf -- "$2"
     ln -s -- "$1" "$2"
+}
+
+# Rewrite a clusters.conf in the current column order when it still uses an older one (idempotent).
+convert_conf() { # file
+    [[ -f $1 ]] || return 0
+    OCS_HISTORY=0 bash -c '. "$1" && _ocs_config_convert "$2"' ocs-install "$LIB" "$1" ||
+        warn "could not convert $1 (old column order is still read)"
 }
 
 # Bash used for interactive shells must be >= 4.
@@ -141,7 +151,7 @@ if [[ ! -e $CONF ]]; then
     install -m 0644 "$SRC_DIR/clusters.conf.example" "$CONF"
     fix "created $CONF (edit it: ocs edit$([[ $MODE == system ]] && echo ' -s'))"
 else
-    ok "config $CONF (kept)"
+    convert_conf "$CONF"
 fi
 
 # shell hook: exactly one, pointing at this install
@@ -235,6 +245,8 @@ for h in "${homes[@]}"; do
             force_link "$LIB" "$ub" && chown -h "$owner" "$ub" && fix "$ub → $LIB" || true
         fi
     fi
+    # personal cluster definitions in an older column order (system install: every user)
+    [[ $MODE == system ]] && convert_conf "$h/.config/ocs/clusters.conf"
     # credential store of early versions (persistent per-person tokens); logins are per session now
     old="$h/.local/state/ocs/kubeconfigs"
     if [[ -d $old ]]; then

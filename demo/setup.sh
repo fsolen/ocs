@@ -122,7 +122,7 @@ done
 
 # lab-sno user overrides its cluster with a path only it can read
 mkdir -p /home/lab-sno/.config/ocs
-echo 'lab-sno | ank | lab | http://api.lab-sno.demo:6443 | | ~/auth/kubeconfig | SNO lab (my own cluster) |' \
+echo 'lab-sno | ank | lab | http://api.lab-sno.demo:6443 | ~/auth/kubeconfig | SNO lab (my own cluster) |' \
     >/home/lab-sno/.config/ocs/clusters.conf
 
 for u in kni lab-sno fatih; do chown -R "$u:$u" "/home/$u"; chmod 700 "/home/$u"; done

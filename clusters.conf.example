@@ -14,16 +14,18 @@
 #   backup      daily etcd backup time HH:MM (24h) on the bastion of its site; empty = no scheduled backup
 #
 # /etc/ocs/clusters.conf is loaded first, ~/.config/ocs/clusters.conf overrides by name.
-# Older column orders are still read; `ocs config convert` rewrites a file in this order.
+# Older column orders are still read; install.sh rewrites such a file in this order.
 # The OAuth address (443 check) is discovered from the API (/.well-known/oauth-authorization-server).
 
+# name      | site | env   | api                                   | kubeconfig                                  | description         | backup
+
 # Cluster folder (/opt/openshift/<name>): leave the kubeconfig column empty
-# prod-ist  | ist | prod  | https://api.prod-ist.example.com:6443 |                                             | Production Istanbul | 01:30
-# stage-01  | ist | stage | https://api.stage-01.example.com:6443 |                                             | Staging             | 02:15
-# prod-ank  | ank | prod  | https://api.prod-ank.example.com:6443 |                                             | Production Ankara   | 01:30
+# prod-ist  | ist  | prod  | https://api.prod-ist.example.com:6443 |                                             | Production Istanbul | 01:30
+# stage-01  | ist  | stage | https://api.stage-01.example.com:6443 |                                             | Staging             | 02:15
+# prod-ank  | ank  | prod  | https://api.prod-ank.example.com:6443 |                                             | Production Ankara   | 01:30
 
 # Installer kubeconfig elsewhere (e.g. the shared `kni` user)
-# lab-sno   | ank | lab   | https://api.lab-sno.example.com:6443  | /home/kni/clusters/lab-sno/auth/kubeconfig  | SNO lab             | 03:00
+# lab-sno   | ank  | lab   | https://api.lab-sno.example.com:6443  | /home/kni/clusters/lab-sno/auth/kubeconfig  | SNO lab             | 03:00
 
 # Personal login (OAuth / LDAP), per terminal session
-# dev-01    | ist | dev   | https://api.dev-01.example.com:6443   | login                                       | Dev cluster         |
+# dev-01    | ist  | dev   | https://api.dev-01.example.com:6443   | login                                       | Dev cluster         |
