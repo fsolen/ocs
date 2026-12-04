@@ -1,10 +1,12 @@
 """Mock endpoints for the ocs demo.
 
 - /readyz (any path) for every api.<cluster>.demo host
+- /.well-known/oauth-authorization-server: issuer of the cluster's OAuth (dev-02: custom route)
 - mirror.demo: /pub/openshift-v4/clients/ocp/<ver>/openshift-{client,install}-linux-<ver>.tar.gz
 """
 
 import io
+import json
 import re
 import tarfile
 from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
@@ -41,6 +43,12 @@ class Handler(BaseHTTPRequestHandler):
         m = MIRROR.match(self.path)
         if m:
             body, ctype = _mirror(m['ver'], m['kind']), 'application/gzip'
+        elif self.path == '/.well-known/oauth-authorization-server':
+            host = (self.headers.get('Host') or '').split(':')[0]
+            cluster = host[4:-5] if host.startswith('api.') and host.endswith('.demo') else ''
+            issuer = ('http://sso.dev-02.demo:443' if cluster == 'dev-02'
+                      else f'http://oauth-openshift.apps.{cluster}.demo:443')
+            body, ctype = json.dumps({'issuer': issuer}).encode(), 'application/json'
         elif self.path.startswith('/pub/'):
             self.send_error(404)
             return

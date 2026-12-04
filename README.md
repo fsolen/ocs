@@ -77,29 +77,42 @@ Açık shell'ler (v0.1.0+) dosyanın değiştiğini fark eder ve bir sonraki `oc
 `/etc/ocs/clusters.conf` önce, `~/.config/ocs/clusters.conf` sonra okunur. Aynı isimdeki tanımı kullanıcı dosyası ezer.
 
 ```
-# name   | site | env   | api                                   | oauth | kubeconfig                                  | açıklama                      | backup
-prod-ist | ist  | prod  | https://api.prod-ist.example.com:6443 |       |                                             | Production Istanbul           | 01:30
-stage-01 | ist  | stage | https://api.stage-01.example.com:6443 |       | /home/kni/clusters/stage-01/auth/kubeconfig | Staging                       | 02:15
-lab-sno  | ank  | lab   | https://api.lab-sno.example.com:6443  |       | ~/auth/kubeconfig                           | SNO lab (lab-sno kullanıcısı) |
-dev-01   | ank  | dev   | https://api.dev-01.example.com:6443   |       | login                                       | OAuth/LDAP ile login          |
+# name   | site | env   | api                                   | kubeconfig                                  | açıklama                      | backup
+prod-ist | ist  | prod  | https://api.prod-ist.example.com:6443 |                                             | Production Istanbul           | 01:30
+stage-01 | ist  | stage | https://api.stage-01.example.com:6443 | /home/kni/clusters/stage-01/auth/kubeconfig | Staging                       | 02:15
+lab-sno  | ank  | lab   | https://api.lab-sno.example.com:6443  | ~/auth/kubeconfig                           | SNO lab (lab-sno kullanıcısı) |
+dev-01   | ank  | dev   | https://api.dev-01.example.com:6443   | login                                       | OAuth/LDAP ile login          |
 ```
 
-- **kubeconfig = boş**: cluster klasörü varsa `/opt/openshift/<ad>/auth/kubeconfig` kullanılır, yoksa `login` gibi davranır.
-- **kubeconfig = dosya yolu**: statik kubeconfig (ör. installer'ın `auth/kubeconfig` dosyası). `~` desteklenir.
-- **kubeconfig = `login`**: statik kimlik yoktur. Bu cluster'a geçince doğrudan kullanıcı adı, ardından şifre sorulur.
-- `ocs login` yalnızca `login` tanımlı cluster'larda çalışır; statik kubeconfig'li cluster'lar o dosyayı kullanır.
-- Toplu login'de (`--all`, `-e`, `-m`) kullanıcı adı ve parola bir kez sorulur. Parola `oc login`'e standart girdiden verilir
-  (`ps` çıktısında görünmez, loglanmaz). OAuth (443) erişilemeyen cluster'lar denenmeden atlanır, sonunda özet gösterilir.
-- Arama ve eşleşme yalnızca **cluster adına** göre yapılır; açıklama alanı aranmaz.
-- Sütun sırası: `name | site | env | api | oauth | kubeconfig | description | backup`. Boş sütunlar boş bırakılabilir.
-- Eski sıradaki satırlar (`name | env | api | kubeconfig | açıklama ...`) hâlâ okunur ve uyarı verilir;
-  `ocs config convert` dosyayı yedeğini alarak yeni sıraya çevirir (sistem dosyası için gerekirse sudo ile kendini çalıştırır).
-  Dosya bastion'lar arasında sync edildiği için iki sunucuda da aynı ocs sürümü olmalı.
-- **oauth** (isteğe bağlı): OAuth adresi. `ocs status` 443 kontrolünü ve `ocs login` öncesi uyarıyı bu adresle yapar.
-  Boşsa API adresinden türetilir: `api.<cluster>.<domain>` → `https://oauth-openshift.apps.<cluster>.<domain>`.
+Sütun sırası: `name | site | env | api | kubeconfig | description | backup`. İsteğe bağlı sütunlar
+boş bırakılabilir ama `|` ayraçlarının hepsi yazılmalıdır. `ocs`, `ocs ls` ve `ocs status` çıktıları da bu sırayla gösterilir
+(NAME, SITE, ENV, API HOST, durum sütunları, DESCRIPTION, BACKUP).
+
+- **name**: benzersiz ad, `ocs <ad>` ile kullanılır. Arama ve eşleşme yalnızca **cluster adına** göre yapılır; açıklama alanı aranmaz.
 - **site** (isteğe bağlı): cluster'ın lokasyonu. `ocs -s`, `ls/status/each/login -s` ve yedek timer'ı bununla süzer.
+- **env**: rengi ve prod korumasını belirler. `prod*`, `prd*` ve `live` prod sayılır.
+- **api**: `https://api.<cluster>.<domain>:6443`
+- **kubeconfig**:
+  - **boş**: cluster klasörü varsa `/opt/openshift/<ad>/auth/kubeconfig` kullanılır, yoksa `login` gibi davranır.
+  - **dosya yolu**: statik kubeconfig (ör. installer'ın `auth/kubeconfig` dosyası). `~` desteklenir.
+  - **`login`**: statik kimlik yoktur. Bu cluster'a geçince doğrudan kullanıcı adı, ardından şifre sorulur.
+- **description**: serbest metin.
 - **backup** (isteğe bağlı, HH:MM): günlük etcd yedek saati. Boşsa otomatik yedek alınmaz.
-- **env** rengi ve prod korumasını belirler: `prod*`, `prd*` ve `live` prod sayılır.
+
+Notlar:
+
+- OAuth adresi config'te yazılmaz. `ocs status` 443 kontrolü ve `ocs login` öncesi uyarı için, `oc login` gibi API'nin
+  `/.well-known/oauth-authorization-server` cevabındaki `issuer` adresini kullanır (özel OAuth route / farklı apps
+  domain'i de doğru bulunur). Adres kullanıcı başına `~/.local/state/ocs/oauth/<cluster>` dosyasında saklanır; OAuth
+  erişilemezse bu kayıt silinip bir sonraki kontrolde yeniden sorgulanır. API'ye ulaşılamazsa adres
+  `api.<cluster>.<domain>` → `https://oauth-openshift.apps.<cluster>.<domain>` şeklinde türetilir.
+
+- `ocs login` yalnızca `login` tanımlı cluster'larda çalışır; statik kubeconfig'li cluster'lar o dosyayı kullanır.
+- Toplu login'de (`--all`, `-e`, `-s`, `-m`) kullanıcı adı ve parola bir kez sorulur. Parola `oc login`'e standart girdiden verilir
+  (`ps` çıktısında görünmez, loglanmaz). OAuth (443) erişilemeyen cluster'lar denenmeden atlanır, sonunda özet gösterilir.
+- Eski sıradaki satırlar (`name | env | api | kubeconfig | açıklama ...` ve `oauth` sütunlu 8 sütunlu biçim) hâlâ okunur
+  ve uyarı verilir; `oauth` sütunu yok sayılır. `ocs config convert` dosyayı yedeğini alarak yeni sıraya çevirir (sistem dosyası için gerekirse sudo ile kendini çalıştırır).
+  Dosya bastion'lar arasında sync edildiği için iki sunucuda da aynı ocs sürümü olmalı.
 
 ## Kullanım
 

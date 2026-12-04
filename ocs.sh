@@ -142,37 +142,38 @@ _ocs_badge() { # env [width]
 
 # ----------------------------------------------------------------- config ---
 #
-# name | env | api | kubeconfig | description
-#   kubeconfig: path to a static kubeconfig (e.g. installer auth/kubeconfig),
-#               or empty / "login" => no static credentials, `ocs login` (per terminal session)
+# name | site | env | api | kubeconfig | description | backup   (see _ocs_template)
 
-# clusters.conf columns:  name | site | env | api | oauth | kubeconfig | description | backup
-# Older orders are still read (column 3 holds the API address there):
-#   name | env | api | kubeconfig | description [| oauth]             (<= 0.3)
-#   name | env | api | kubeconfig | description | site | backup | oauth (0.4)
-# -> _F[0..7] in the current order, _F_OLD=1 for an old line
+# clusters.conf columns:  name | site | env | api | kubeconfig | description | backup
+# Older layouts are still read (their oauth column is dropped; the OAuth URL is discovered):
+#   name | env | api | kubeconfig | description [| oauth]                       (<= 0.3)
+#   name | env | api | kubeconfig | description | site | backup | oauth           (0.4)
+#   name | site | env | api | oauth | kubeconfig | description | backup          (8 columns)
+# -> _F[0..6] in the current order, _F_OLD=1 for an old line
 _ocs_conf_fields() { # line
     local -a c
-    local x i
+    local x i seps=${1//[^|]/}
     IFS='|' read -r -a c <<<"$1"
     for i in 0 1 2 3 4 5 6 7; do _ocs_trim "${c[i]:-}"; c[i]=$REPLY; done
     x=${c[2]}
+    _F_OLD=1
     if [[ $x == *://* || $x == api.* || $x =~ :[0-9]+$ ]]; then
-        _F_OLD=1
         if [[ -z ${c[6]} && -z ${c[7]} && ( ${c[5]} == *://* || ${c[5]} == *.* ) ]]; then
-            _F=("${c[0]}" '' "${c[1]}" "${c[2]}" "${c[5]}" "${c[3]}" "${c[4]}" '')
+            _F=("${c[0]}" '' "${c[1]}" "${c[2]}" "${c[3]}" "${c[4]}" '')
         else
-            _F=("${c[0]}" "${c[5]}" "${c[1]}" "${c[2]}" "${c[7]}" "${c[3]}" "${c[4]}" "${c[6]}")
+            _F=("${c[0]}" "${c[5]}" "${c[1]}" "${c[2]}" "${c[3]}" "${c[4]}" "${c[6]}")
         fi
+    elif ((${#seps} >= 7)); then
+        _F=("${c[0]}" "${c[1]}" "${c[2]}" "${c[3]}" "${c[5]}" "${c[6]}" "${c[7]}")
     else
         _F_OLD=0
-        _F=("${c[@]:0:8}")
+        _F=("${c[@]:0:7}")
     fi
 }
 
 # Rewrite a clusters.conf in the current column order (comments kept, aligned, backup copy).
 _ocs_config_convert() { # [file]
-    local f=${1:-$OCS_SYSTEM_CONFIG} line tmp n=0 i cw=(4 4 3 3 5 10 11 6)
+    local f=${1:-$OCS_SYSTEM_CONFIG} line tmp n=0 i cw=(4 4 3 3 10 11 6)
     local -a rows=() kinds=()
     [[ -r $f ]] || { _ocs_err "cannot read $f"; return 1; }
     if [[ ! -w $f ]]; then
@@ -189,7 +190,7 @@ _ocs_config_convert() { # [file]
         _ocs_conf_fields "$REPLY"
         ((_F_OLD)) && ((n++))
         rows+=("$(printf '%s\x1f' "${_F[@]}")") kinds+=(r)
-        for i in 0 1 2 3 4 5 6 7; do ((${#_F[i]} > cw[i])) && cw[i]=${#_F[i]}; done
+        for i in 0 1 2 3 4 5 6; do ((${#_F[i]} > cw[i])) && cw[i]=${#_F[i]}; done
     done <"$f"
     ((n)) || { _ocs_ok "$f already uses the current column order"; return 0; }
     tmp=$(mktemp "$f.XXXX") || return 1
@@ -197,34 +198,33 @@ _ocs_config_convert() { # [file]
         if [[ ${kinds[i]} == c ]]; then
             # the old column legend line is replaced by the new one
             if [[ ${rows[i]} =~ ^#[[:space:]]*name[[:space:]]*\| ]]; then
-                printf '# %-*s | %-*s | %-*s | %-*s | %-*s | %-*s | %-*s | %s\n' $((cw[0] - 2)) name "${cw[1]}" site "${cw[2]}" env \
-                    "${cw[3]}" api "${cw[4]}" oauth "${cw[5]}" kubeconfig "${cw[6]}" description backup
+                printf '# %-*s | %-*s | %-*s | %-*s | %-*s | %-*s | %s\n' $((cw[0] - 2)) name "${cw[1]}" site "${cw[2]}" env \
+                    "${cw[3]}" api "${cw[4]}" kubeconfig "${cw[5]}" description backup
             else
                 printf '%s\n' "${rows[i]}"
             fi
             continue
         fi
         IFS=$'\x1f' read -r -a _F <<<"${rows[i]}"
-        printf '%-*s | %-*s | %-*s | %-*s | %-*s | %-*s | %-*s | %s\n' "${cw[0]}" "${_F[0]}" "${cw[1]}" "${_F[1]:-}" \
-            "${cw[2]}" "${_F[2]:-}" "${cw[3]}" "${_F[3]:-}" "${cw[4]}" "${_F[4]:-}" "${cw[5]}" "${_F[5]:-}" \
-            "${cw[6]}" "${_F[6]:-}" "${_F[7]:-}"
+        printf '%-*s | %-*s | %-*s | %-*s | %-*s | %-*s | %s\n' "${cw[0]}" "${_F[0]}" "${cw[1]}" "${_F[1]:-}" \
+            "${cw[2]}" "${_F[2]:-}" "${cw[3]}" "${_F[3]:-}" "${cw[4]}" "${_F[4]:-}" "${cw[5]}" "${_F[5]:-}" "${_F[6]:-}"
     done | sed 's/[[:space:]]*$//' >"$tmp"
     cp -p -- "$f" "$f.bak-$(printf '%(%Y%m%d-%H%M%S)T' -1)" || { rm -f -- "$tmp"; return 1; }
     chmod --reference="$f" "$tmp" 2>/dev/null
     mv -f -- "$tmp" "$f" || return 1
-    _ocs_ok "$f: $n line(s) converted to: name | site | env | api | oauth | kubeconfig | description | backup (backup copy kept)"
+    _ocs_ok "$f: $n line(s) converted to: name | site | env | api | kubeconfig | description | backup (backup copy kept)"
 }
 
 _ocs_load() {
-    local quiet=${1:-} f line name env api kc desc site bt oauth i idx dir
-    _OCS_N=() _OCS_E=() _OCS_A=() _OCS_K=() _OCS_D=() _OCS_R=() _OCS_O=() _OCS_S=() _OCS_B=()
+    local quiet=${1:-} f line name env api kc desc site bt i idx dir
+    _OCS_N=() _OCS_E=() _OCS_A=() _OCS_K=() _OCS_D=() _OCS_R=() _OCS_S=() _OCS_B=()
     for f in "$OCS_SYSTEM_CONFIG" "$OCS_USER_CONFIG"; do
         [[ -r $f ]] || continue
         while IFS= read -r line || [[ -n $line ]]; do
             _ocs_trim "$line"; line=$REPLY
             [[ -z $line || $line == \#* ]] && continue
             _ocs_conf_fields "$line"
-            name=${_F[0]} site=${_F[1]} env=${_F[2]} api=${_F[3]} oauth=${_F[4]} kc=${_F[5]} desc=${_F[6]} bt=${_F[7]}
+            name=${_F[0]} site=${_F[1]} env=${_F[2]} api=${_F[3]} kc=${_F[4]} desc=${_F[5]} bt=${_F[6]}
             if ((_F_OLD)) && [[ -z $quiet && $_OCS_WARNED != *"|old:$f|"* ]]; then
                 _ocs_warn "${f}: old column order, convert with: ocs config convert"
                 _OCS_WARNED+="|old:$f|"
@@ -236,7 +236,6 @@ _ocs_load() {
             _ocs_trim "$desc"; desc=$REPLY
             _ocs_trim "$site"; site=$REPLY
             _ocs_trim "$bt"; bt=$REPLY
-            _ocs_trim "$oauth"; oauth=${REPLY%/}
             if [[ -n $bt && ! $bt =~ ^([01][0-9]|2[0-3]):[0-5][0-9]$ ]]; then
                 if [[ -z $quiet && $_OCS_WARNED != *"|bt:$name:$bt|"* ]]; then
                     _ocs_warn "${f}: $name: backup time '$bt' is not HH:MM (24h), no scheduled backup"
@@ -265,7 +264,7 @@ _ocs_load() {
             for i in "${!_OCS_N[@]}"; do
                 [[ ${_OCS_N[i]} == "$name" ]] && { idx=$i; break; }
             done
-            _OCS_N[idx]=$name _OCS_E[idx]=$env _OCS_A[idx]=$api _OCS_K[idx]=$kc _OCS_D[idx]=$desc _OCS_R[idx]=$dir _OCS_O[idx]=$oauth \
+            _OCS_N[idx]=$name _OCS_E[idx]=$env _OCS_A[idx]=$api _OCS_K[idx]=$kc _OCS_D[idx]=$desc _OCS_R[idx]=$dir \
                 _OCS_S[idx]=$site _OCS_B[idx]=$bt
         done <"$f"
     done
@@ -320,13 +319,13 @@ _ocs_src_kc() {
 # exact/prefix/substring match on the cluster name; picker (pre-filtered) when ambiguous
 # Keep only the clusters at the given indexes (in that order).
 _ocs_keep() { # index...
-    local i fn=() fe=() fa=() fk=() fd=() fr=() fo=() fs=() fb=()
+    local i fn=() fe=() fa=() fk=() fd=() fr=() fs=() fb=()
     for i; do
         fn+=("${_OCS_N[i]}") fe+=("${_OCS_E[i]}") fa+=("${_OCS_A[i]}") fk+=("${_OCS_K[i]}") fd+=("${_OCS_D[i]}")
-        fr+=("${_OCS_R[i]}") fo+=("${_OCS_O[i]}") fs+=("${_OCS_S[i]}") fb+=("${_OCS_B[i]}")
+        fr+=("${_OCS_R[i]}") fs+=("${_OCS_S[i]}") fb+=("${_OCS_B[i]}")
     done
     _OCS_N=("${fn[@]}") _OCS_E=("${fe[@]}") _OCS_A=("${fa[@]}") _OCS_K=("${fk[@]}") _OCS_D=("${fd[@]}")
-    _OCS_R=("${fr[@]}") _OCS_O=("${fo[@]}") _OCS_S=("${fs[@]}") _OCS_B=("${fb[@]}")
+    _OCS_R=("${fr[@]}") _OCS_S=("${fs[@]}") _OCS_B=("${fb[@]}")
 }
 
 # site filter: one site or a comma list, case-insensitive
@@ -387,31 +386,45 @@ _ocs_resolve() {
 
 _ocs_widths() {
     local i h
-    _OCS_NW=4 _OCS_EW=3 _OCS_HW=4 _OCS_SW=0
+    _OCS_NW=4 _OCS_EW=3 _OCS_HW=4 _OCS_SW=0 _OCS_DW=11 _OCS_BW=0
     for i in "${!_OCS_N[@]}"; do
         ((${#_OCS_S[i]} > _OCS_SW)) && _OCS_SW=${#_OCS_S[i]}
+        ((${#_OCS_D[i]} > _OCS_DW)) && _OCS_DW=${#_OCS_D[i]}
+        [[ -n ${_OCS_B[i]} ]] && _OCS_BW=6
         h=${_OCS_A[i]#*://}; h=${h%%/*}
         ((${#_OCS_N[i]} > _OCS_NW)) && _OCS_NW=${#_OCS_N[i]}
         ((${#_OCS_E[i]} > _OCS_EW)) && _OCS_EW=${#_OCS_E[i]}
         ((${#h} > _OCS_HW)) && _OCS_HW=${#h}
     done
-    # SITE column only when at least one cluster has a site
+    # SITE / BACKUP columns only when at least one cluster has one
     ((_OCS_SW)) && ((_OCS_SW < 4)) && _OCS_SW=4
     return 0
 }
 
-_ocs_line() { # index [extra-column] -> REPLY, plus _L_PRE / _L_NAME / _L_POST for the picker
-    local i=$1 extra=${2:-} mark='  ' host
+# pad to a width in characters (printf pads bytes; descriptions may contain UTF-8)
+_ocs_pad() { # text width -> REPLY
+    local n=$(($2 - ${#1}))
+    ((n < 0)) && n=0
+    printf -v REPLY '%s%*s' "$1" "$n" ''
+}
+
+# columns follow clusters.conf: name | site | env | api [| status cells] | description | backup
+_ocs_line() { # index [extra-columns] -> REPLY, plus _L_PRE / _L_NAME / _L_POST for the picker
+    local i=$1 extra=${2:-} mark='  ' host site='' desc
+    desc=${_OCS_D[i]}
     if [[ ${_OCS_N[i]} == "${OCS_CLUSTER:-}" ]]; then
         if [[ -n $_oc_0 ]]; then mark="${_oc_g}●${_oc_0} "; else mark='* '; fi
     fi
     host=${_OCS_A[i]#*://}; host=${host%%/*}
-    _ocs_badge "${_OCS_E[i]}" "$_OCS_EW"
-    _L_PRE="$mark$REPLY"
+    _L_PRE=$mark
     printf -v _L_NAME '%s%-*s%s' "$_oc_b" "$_OCS_NW" "${_OCS_N[i]}" "$_oc_0"
-    local site=''
     ((_OCS_SW)) && printf -v site '%s%-*s%s  ' "$_oc_c" "$_OCS_SW" "${_OCS_S[i]:--}" "$_oc_0"
-    printf -v _L_POST ' %s%s%-*s%s  %s%s' "$site" "$_oc_d" "$_OCS_HW" "$host" "$_oc_0" "${extra:+$extra  }" "${_OCS_D[i]}"
+    if ((_OCS_BW)); then
+        _ocs_pad "$desc" "$_OCS_DW"
+        desc="$REPLY  ${_OCS_B[i]:-${_oc_d}-${_oc_0}}"
+    fi
+    _ocs_badge "${_OCS_E[i]}" "$_OCS_EW"
+    printf -v _L_POST ' %s%s  %s%-*s%s  %s%s' "$site" "$REPLY" "$_oc_d" "$_OCS_HW" "$host" "$_oc_0" "${extra:+$extra  }" "$desc"
     REPLY="$_L_PRE $_L_NAME $_L_POST"
 }
 
@@ -741,8 +754,11 @@ _ocs_login_do() { # index user [password]   (no password: oc asks on the termina
 
 _ocs_oauth_down() { # index  -> 0 when the OAuth endpoint (443) does not answer at all
     _ocs_oauth_url "$1"
-    [[ -n $REPLY ]] && command -v curl >/dev/null 2>&1 &&
-        [[ $(curl -sk -m "$OCS_TIMEOUT" -o /dev/null -w '%{http_code}' "$REPLY/healthz" 2>/dev/null) == 000 ]]
+    [[ -n $REPLY ]] && command -v curl >/dev/null 2>&1 || return 1
+    [[ $(curl -sk -m "$OCS_TIMEOUT" -o /dev/null -w '%{http_code}' "$REPLY/healthz" 2>/dev/null) == 000 ]] || return 1
+    # a stale cached address is discovered again next time
+    [[ -n $_OCS_OAUTH_CACHE ]] && rm -f -- "$_OCS_OAUTH_CACHE"
+    return 0
 }
 
 _ocs_login_usage() {
@@ -958,7 +974,7 @@ _ocs_list() {
                     else cred="${_oc_r}✗ no kc  ${_oc_0}"; fi ;;
             *) cred="${_oc_y}↪ login  ${_oc_0}" ;;
         esac
-        _ocs_line "$i" "$cred  $(printf '%-6s' "${_OCS_B[i]:--}")"
+        _ocs_line "$i" "$cred"
         printf '%s\n' "$REPLY"
     done
     printf '%s  config: %s %s%s\n' "$_oc_d" "$OCS_SYSTEM_CONFIG" "$OCS_USER_CONFIG" "$_oc_0"
@@ -981,11 +997,26 @@ _ocs_current() {
 }
 
 # Parallel health/identity probe of all clusters -> _OCS_ST[i] (formatted status columns)
-# OAuth endpoint used by `oc login`: 6th config column, else derived from api.<cluster>.<domain>
-_ocs_oauth_url() { # index -> REPLY ('' if it cannot be derived)
-    local a=${_OCS_A[$1]} h
-    REPLY=${_OCS_O[$1]:-}
-    [[ -n $REPLY ]] && { [[ $REPLY == *://* ]] || REPLY="https://$REPLY"; return 0; }
+# OAuth endpoint used by `oc login`, discovered like oc does (issuer of
+# <api>/.well-known/oauth-authorization-server) and cached per user in $OCS_STATE_DIR/oauth/<name>;
+# falls back to oauth-openshift.apps.<cluster>.<domain> derived from api.<cluster>.<domain>.
+# _OCS_OAUTH_CACHE = cache file when the URL came from the cache or discovery.
+_ocs_oauth_url() { # index [timeout] -> REPLY ('' if unknown)
+    local a=${_OCS_A[$1]} h c=$OCS_STATE_DIR/oauth/${_OCS_N[$1]} line j
+    _OCS_OAUTH_CACHE=''
+    if [[ -r $c ]] && read -r line <"$c" && [[ ${line%% *} == "$a" && -n ${line#* } ]]; then
+        REPLY=${line#* } _OCS_OAUTH_CACHE=$c
+        return 0
+    fi
+    if command -v curl >/dev/null 2>&1; then
+        j=$(curl -sk -m "${2:-$OCS_TIMEOUT}" "$a/.well-known/oauth-authorization-server" 2>/dev/null)
+        if [[ $j =~ \"issuer\"[[:space:]]*:[[:space:]]*\"([^\"]+)\" ]]; then
+            REPLY=${BASH_REMATCH[1]%/}
+            _ocs_mkdir "${c%/*}" && printf '%s %s\n' "$a" "$REPLY" >"$c.$$" && mv -f -- "$c.$$" "$c" && _OCS_OAUTH_CACHE=$c
+            return 0
+        fi
+    fi
+    REPLY=''
     h=${a#*://}; h=${h%%[:/]*}
     [[ $h == api.* ]] || return 0
     REPLY="https://oauth-openshift.apps.${h#api.}"
@@ -1016,10 +1047,14 @@ _ocs_probe() { # timeout
         for i in "${!_OCS_N[@]}"; do
             (
                 ocode=''
-                _ocs_oauth_url "$i"
-                if [[ -n $REPLY ]]; then
-                    curl -sk -m "$t" -o /dev/null -w '%{http_code}' "$REPLY/healthz" >"$tmp/$i.oauth" 2>/dev/null &
-                fi
+                (
+                    _ocs_oauth_url "$i" "$t"
+                    [[ -n $REPLY ]] || exit 0
+                    ocode=$(curl -sk -m "$t" -o /dev/null -w '%{http_code}' "$REPLY/healthz" 2>/dev/null)
+                    # a stale cached address is discovered again next time
+                    [[ ${ocode:-000} == 000 && -n $_OCS_OAUTH_CACHE ]] && rm -f -- "$_OCS_OAUTH_CACHE"
+                    printf '%s' "$ocode" >"$tmp/$i.oauth"
+                ) &
                 code=$(curl -sk -m "$t" -o /dev/null -w '%{http_code}' "${_OCS_A[i]}/readyz" 2>/dev/null)
                 code=${code:-000} who='' ver=''
                 _ocs_src_kc "$i"
@@ -1062,17 +1097,18 @@ _ocs_probe() { # timeout
     rm -rf -- "$tmp"
 }
 
-# column header matching _ocs_line (mark, badge, name, host[, status cells], description) -> REPLY
-_ocs_hdr() { # 0: plain | 1: status columns | ls: credentials + backup time
-    local cells=''
+# column header matching _ocs_line (mark, name, site, badge, host[, cells], description, backup) -> REPLY
+_ocs_hdr() { # 0: plain | 1: status columns | ls: credentials
+    local cells='' site='' desc=DESCRIPTION
     case ${1:-0} in
         1) printf -v cells '%-9s  %-9s  %-22s  %-8s  ' API:6443 OAUTH:443 USER VERSION ;;
-        ls) printf -v cells '%-9s  %-6s  ' CREDS BACKUP ;;
+        ls) printf -v cells '%-9s  ' CREDS ;;
     esac
-    # coloured badges are " PROD ", plain ones "[PROD]": the label starts one column in
-    local site=''
     ((_OCS_SW)) && printf -v site '%-*s  ' "$_OCS_SW" SITE
-    printf -v REPLY '  %-*s %-*s  %s%-*s  %s%s' $((_OCS_EW + 2)) " ENV" "$_OCS_NW" NAME "$site" "$_OCS_HW" "API HOST" "$cells" DESCRIPTION
+    ((_OCS_BW)) && printf -v desc '%-*s  BACKUP' "$_OCS_DW" DESCRIPTION
+    # coloured badges are " PROD ", plain ones "[PROD]": the label starts one column in
+    printf -v REPLY '   %-*s  %s%-*s  %-*s  %s%s' "$_OCS_NW" NAME "$site" $((_OCS_EW + 2)) " ENV" \
+        "$_OCS_HW" "API HOST" "$cells" "$desc"
 }
 
 _ocs_status() {
@@ -1584,7 +1620,7 @@ EOF
      3. tools  ocs tools ${ver:-<version>} $([[ $m == ipi ]] && echo "--baremetal $name") --use $name
      4.        ocs prepare $name
    clusters.conf line (ocs edit -s), kubeconfig column empty = $d/auth/kubeconfig:
-     $name | ${site} | $env | https://api.$name.$dom:6443 | | | ${desc:-$m cluster} | ${bkt}
+     $name | ${site} | $env | https://api.$name.$dom:6443 | | ${desc:-$m cluster} | ${bkt}
 EOF
 }
 
@@ -2968,9 +3004,10 @@ _ocs_template() {
     cat <<'EOF'
 # ocs cluster definitions
 #
-# name | site | env | api | oauth | kubeconfig | description | backup
+# name | site | env | api | kubeconfig | description | backup
 #
 #   name        unique id, used as `ocs <name>` (letters, digits, . _ -)
+#   site        location of the cluster (ocs -s <site>, ocs backup etcd set-timer -s <site>)
 #   env         prod / stage / test / dev / lab ...  (prod => red badge + confirmation)
 #   api         https://api.<cluster>.<domain>:6443
 #   kubeconfig  path to a static kubeconfig (e.g. installer auth/kubeconfig; ~ allowed),
@@ -2978,18 +3015,17 @@ _ocs_template() {
 #               or "login" => no static credentials: switching or `ocs login` asks
 #               username + password; the login lives only in the current terminal session
 #   description free text
-#   site        location of the cluster (ocs -s <site>, ocs backup etcd set-timer -s <site>)
 #   backup      daily etcd backup time HH:MM (24h); empty = no scheduled backup
-#   oauth       OAuth URL checked on 443 by `ocs status` / `ocs login`
-#               (default: https://oauth-openshift.apps.<cluster>.<domain>, derived from api)
-#   site, oauth and backup may stay empty (columns in this order; older orders are still read,
-#   ocs config convert rewrites them)
+#
+#   site, kubeconfig and backup may stay empty, but keep every | separator.
+#   The OAuth address (443 check) is discovered from the API, like oc login does.
+#   Older column orders are still read; `ocs config convert` rewrites them.
 #
 # /etc/ocs/clusters.conf is loaded first, ~/.config/ocs/clusters.conf overrides by name.
 
-# prod-ist | ist | prod  | https://api.prod-ist.example.com:6443 | |                                   | Production Istanbul | 01:30
-# stage-01 | ist | stage | https://api.stage-01.example.com:6443 | | login                             | Staging             |
-# lab-sno  | ank | lab   | https://api.lab-sno.example.com:6443  | | /home/kni/lab-sno/auth/kubeconfig | SNO lab             | 02:15
+# prod-ist | ist | prod  | https://api.prod-ist.example.com:6443 |                                   | Production Istanbul | 01:30
+# stage-01 | ist | stage | https://api.stage-01.example.com:6443 | login                             | Staging             |
+# lab-sno  | ank | lab   | https://api.lab-sno.example.com:6443  | /home/kni/lab-sno/auth/kubeconfig | SNO lab             | 02:15
 EOF
 }
 
