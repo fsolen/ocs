@@ -94,6 +94,7 @@ if [[ $ACTION == uninstall ]]; then
     [[ -L $BIN || -f $BIN ]] && rm -f -- "$BIN"
     if [[ $MODE == system ]]; then
         rm -f -- "$HOOK"
+        [[ -L /usr/bin/ocs && $(readlink /usr/bin/ocs) == "$LIB" ]] && rm -f -- /usr/bin/ocs
         for t in ocs-etcd-backup ocs-sync; do
             [[ -f $UNIT_DIR/$t.timer ]] || continue
             systemctl disable --now "$t.timer" >/dev/null 2>&1 || true
@@ -123,6 +124,17 @@ mv -f -- "$LIB.new" "$LIB"
 if [[ -n $old_ver && $old_ver != "$new_ver" ]]; then ok "library $LIB (v$old_ver → v$new_ver)"; else ok "library $LIB (v$new_ver)"; fi
 
 if force_link "$LIB" "$BIN"; then fix "command $BIN → $LIB"; else ok "command $BIN"; fi
+# `sudo ocs ...`: sudo's secure_path (RHEL: /sbin:/bin:/usr/sbin:/usr/bin) does not include /usr/local/bin
+SUDO_BIN=/usr/bin/ocs
+if [[ $MODE == system ]]; then
+    if [[ -e $SUDO_BIN && ! -L $SUDO_BIN ]]; then
+        warn "$SUDO_BIN exists and is not an ocs link: left alone ('sudo ocs' may not find ocs)"
+    elif force_link "$LIB" "$SUDO_BIN"; then
+        fix "command $SUDO_BIN → $LIB (for sudo)"
+    else
+        ok "command $SUDO_BIN (for sudo)"
+    fi
+fi
 
 if [[ ! -e $CONF ]]; then
     install -d -m 0755 "$(dirname "$CONF")"
@@ -256,7 +268,7 @@ for h in "${homes[@]}"; do
 done
 
 if [[ $MODE == user && ! -d $ROOT_DIR ]]; then
-    warn "cluster folders ($ROOT_DIR) need root once: sudo ./install.sh -s  (or: sudo ocs root-setup $USER)"
+    warn "cluster folders ($ROOT_DIR) need root once: sudo ./install.sh -s  (or: ocs root-setup $USER)"
 fi
 
 hash -r 2>/dev/null || true

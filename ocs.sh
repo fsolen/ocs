@@ -1204,7 +1204,7 @@ _ocs_in_group() { # [user]  without user: groups of this process (what file acce
 # Optionally adds a user to the group. Idempotent; install.sh -s uses it too.
 _ocs_root_setup() { # [user-to-add]
     local u=${1:-} p
-    ((EUID == 0)) || { _ocs_err "must run as root: sudo ocs root-setup"; return 1; }
+    ((EUID == 0)) || { _ocs_err "must run as root: ocs root-setup (runs sudo itself)"; return 1; }
     if ! _ocs_has_group "$OCS_GROUP"; then
         if command -v groupadd >/dev/null 2>&1; then groupadd "$OCS_GROUP"; else addgroup "$OCS_GROUP" >/dev/null; fi ||
             { _ocs_err "could not create group $OCS_GROUP"; return 1; }
@@ -1274,7 +1274,7 @@ _ocs_root_ensure() {
         _ocs_group_join || return 1
         [[ -w $OCS_ROOT ]] && return 0
     fi
-    _ocs_err "$OCS_ROOT is not writable for group $OCS_GROUP (ls -ld $OCS_ROOT); repair: sudo ocs root-setup"
+    _ocs_err "$OCS_ROOT is not writable for group $OCS_GROUP (ls -ld $OCS_ROOT); repair: ocs root-setup"
     return 1
 }
 
@@ -2216,7 +2216,7 @@ _ocs_sync_run() { # [peer] [--dry-run] [--force] [-q]
         esac
         shift
     done
-    ((EUID == 0)) || { _ocs_err "ocs sync must run as root (sudo ocs sync)"; return 1; }
+    ((EUID == 0)) || { _ocs_err "ocs sync must run as root"; return 1; }
     [[ -n $peer ]] || { _ocs_err "no peer: ocs sync <host> or ocs sync setup <host>"; return 2; }
     [[ $peer =~ ^[A-Za-z0-9._-]+$ ]] || { _ocs_err "bad peer name '$peer'"; return 2; }
     command -v rsync >/dev/null 2>&1 || { _ocs_err "rsync not installed"; return 1; }
@@ -2436,7 +2436,7 @@ _ocs_sync_setup() { # peer [--interval MIN]
         esac
         shift
     done
-    ((EUID == 0)) || { _ocs_err "run as root: sudo ocs sync setup <peer>"; return 1; }
+    ((EUID == 0)) || { _ocs_err "run as root: ocs sync setup <peer>"; return 1; }
     [[ $peer =~ ^[A-Za-z0-9._-]+$ ]] || { _ocs_sync_usage >&2; return 2; }
     [[ $iv =~ ^[0-9]+$ ]] && ((iv >= 1 && iv <= 1440)) || { _ocs_err "--interval: minutes 1-1440"; return 2; }
     for bin in rsync ssh-keygen find; do command -v "$bin" >/dev/null 2>&1 || { _ocs_err "$bin not installed"; return 1; }; done
@@ -2469,8 +2469,8 @@ _ocs_sync_setup() { # peer [--interval MIN]
     _ocs_sync_timer_write "$iv"
     cat >&2 <<EOF
    next:
-     on $peer:  sudo ocs sync setup $me --interval $iv
-     here:      sudo ocs sync --dry-run   then   sudo ocs sync
+     on $peer:  ocs sync setup $me --interval $iv
+     here:      ocs sync --dry-run   then   ocs sync
 EOF
 }
 
@@ -2485,7 +2485,7 @@ _ocs_sync_status() {
             printf '   %-8s %s\n' "$k" "$line"
         done <"$f"
     elif [[ ! -r $OCS_SYNC_DIR/sync.log ]]; then
-        printf '   %sno run yet (state is root-only: sudo ocs sync status)%s\n' "$_oc_d" "$_oc_0"
+        printf '   %sno run yet (no state yet)%s\n' "$_oc_d" "$_oc_0"
     fi
     command -v systemctl >/dev/null 2>&1 && [[ -d /run/systemd/system ]] &&
         systemctl list-timers ocs-sync.timer --no-pager 2>/dev/null | sed -n '2p' | sed 's/^/   next     /'
@@ -2592,7 +2592,7 @@ ${b}${c}⎈ ocs${z} ${d}v$OCS_VERSION — OpenShift Cluster Switcher${z}
   ${b}ocs backup etcd${z} [name|--all] [--keep N]
                             etcd snapshot via a control-plane node (daily timer: ocs-etcd-backup.timer)
   ${b}ocs fix-perms${z} [name|--all]  group-share a folder ($OCS_GROUP)
-  ${b}sudo ocs root-setup${z} [user]  create/repair $OCS_ROOT (group, git); adds [user] to $OCS_GROUP
+  ${b}ocs root-setup${z} [user]       create/repair $OCS_ROOT (group, git); adds [user] to $OCS_GROUP
   ${b}ocs join${z}                  add yourself to $OCS_GROUP (sudo) and activate it in this shell
   ${b}ocs sync${z} [peer] [--dry-run] | setup <peer> [--interval MIN] | interval MIN | status | conflicts
                             two-way sync of $OCS_ROOT and ${OCS_SYSTEM_CONFIG%/*} with the other bastion (root)
@@ -2640,6 +2640,17 @@ ocs() {
         ls | list | st | status)
             _ocs_opt_m "$@" || return
             shift "$_OCS_SHIFT"
+            ;;
+    esac
+    # root-only commands: re-run through sudo (a shell function is invisible to sudo, and sudo's
+    # secure_path usually lacks /usr/local/bin, so the library is called by its full path)
+    case $cmd in
+        sync | root-setup)
+            if ((EUID != 0)); then
+                command -v sudo >/dev/null 2>&1 || { _ocs_err "ocs $cmd must run as root"; return 1; }
+                sudo -- "$_OCS_SELF" "$cmd" "$@"
+                return
+            fi
             ;;
     esac
     case $cmd in
