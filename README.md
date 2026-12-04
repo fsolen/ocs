@@ -176,6 +176,45 @@ sudo ocs edit -s                       # prod-ist satırında kubeconfig sütunu
 git -C /opt/openshift commit -m "import prod-ist"
 ```
 
+## Bastion'lar arası senkron (`ocs sync`)
+
+İki lokasyondaki iki bastion arasında `/opt/openshift` ve `/etc/ocs` iki yönlü senkronlanır (root olarak, rsync + ssh).
+
+```bash
+sudo ocs sync setup bastion02 --interval 60   # bastion01'de (anahtar, peer'da yetki, timer)
+sudo ocs sync setup bastion01 --interval 60   # bastion02'de
+sudo ocs sync --dry-run                       # ne yapılacağını göster
+sudo ocs sync                                 # elle çalıştır (timer da bunu çağırır)
+sudo ocs sync interval 15                     # timer aralığını değiştir (dakika, 1-1440)
+sudo ocs sync status | conflicts              # son çalışma, log / çakışma ve çöp kopyaları
+```
+
+Her çalıştırmada (iki tarafta da kilit alınarak):
+
+| Durum | Sonuç |
+|---|---|
+| Sadece bir tarafta değişti / eklendi / silindi | Karşıya aktarılır (silme dahil) |
+| İki tarafta farklı değişti (çakışma) | **mtime'ı yeni olan kazanır**, kaybeden `/var/lib/ocs/sync/conflicts/<tarih>/` altına alınır |
+| Bir tarafta silindi, diğerinde değişti | Değişiklik kazanır |
+| İlk çalıştırma | Birleştirme, yeni olan kazanır, hiçbir şey silinmez |
+
+- Sadece değişen dosyalar aktarılır (rsync delta). İzin, sahip, grup, ACL, xattr, hard link ve mtime korunur
+  (`-aHAX`). Dosyalar geçici isimle yazılıp yerine konduğu için yarım dosya oluşmaz.
+- Silinenler karşı tarafta `/var/lib/ocs/sync/trash/<tarih>/` altına taşınır (14 gün).
+- Son 15 saniyede yazılmış dosyalar bir sonraki tura bırakılır.
+- Kesilen bir çalıştırma ortak durumu (baseline) güncellemez; bir sonraki tur kaldığı yerden devam eder.
+- Korumalar: saat farkı > 5 sn (chrony), eksik/bağlanmamış klasör, bir taraftaki dosyaların %25'inden fazlasının
+  ya da bütün bir cluster klasörünün silinmesi → çalıştırma yapılmaz (bilerek yapıldıysa `--force`).
+  Peer meşgulse o tur atlanır.
+- Sync anahtarı peer'da `command="ocs sync-agent"` ile kısıtlıdır: sadece tarama, kilit ve rsync yapılabilir.
+  sshd'de root için `PermitRootLogin prohibit-password` (veya `forced-commands-only`) yeterlidir.
+  Root ile ssh yapılamıyorsa setup, peer'daki `/root/.ssh/authorized_keys`'e eklenecek satırı yazar.
+- Kullanıcı ve grup adları (`ocp-admins`, kişiler) iki sunucuda aynı olmalıdır. Sahiplik isimle eşlenir.
+- `/etc/ocs/sync.env` (peer adı ve aralık) senkronlanmaz. `.git` de diğer dosyalar gibi senkronlanır: iki
+  sunucuda aynı aralıkta commit atılırsa yeni olan kazanır, diğer tarafın commit'i git geçmişinde görünmez
+  (dosyaları `conflicts/` altında kalır). Commit'leri tek bastion'dan atmak bu riski ortadan kaldırır.
+- etcd yedekleri (`backup/`) de senkronlanır. Yedek timer'ı iki bastion'da açıksa aynı cluster iki kez yedeklenir.
+
 ## Ayarlar (ortam değişkenleri)
 
 `ocs.sh` source edilmeden önce (ör. `~/.bashrc` içinde) ayarlanır:
@@ -209,6 +248,7 @@ git -C /opt/openshift commit -m "import prod-ist"
 | `OCS_RELEASE_IMAGE` | `quay.io/openshift-release-dev/ocp-release` | `--baremetal` için release image |
 | `OCS_BACKUP_ROOT` | | etcd yedek kökü (boş: `<klasör>/backup`) |
 | `OCS_BACKUP_KEEP` | `30` | Cluster başına tutulan etcd yedeği |
+| `OCS_SYNC_SETTLE` / `OCS_SYNC_MAX_SKEW` / `OCS_SYNC_MAX_DELETE` / `OCS_SYNC_KEEP_DAYS` | `15` / `5` / `25` / `14` | sync: bekleme (sn), saat farkı (sn), silme eşiği (%), conflicts/trash saklama (gün) |
 | `OCS_SYSTEM_CONFIG` / `OCS_USER_CONFIG` | `/etc/ocs/clusters.conf` / `~/.config/ocs/clusters.conf` | Config dosyalarının yolları |
 
 ## Mock demo (Docker)
@@ -227,6 +267,7 @@ demo/run.sh rm                       # demo'yu kaldırır
 - `/opt/openshift`'te `prod-ist` ve `stage-01` hazır (migrate edilmiş, git'te). `prod-ank` ve `test-01` eski
   yapıda (`~kni/clusters/`), `ocs migrate` denemek için. `ocs tools` sahte bir mirror'dan indirir; `ocs ssh`
   ve `ocs backup etcd` sahte node'lara gider.
+- İkinci bastion: `ocs-demo-b` (`bastion02`). Sync denemek için: `docker exec -it ocs-demo ocs sync setup bastion02` ve `docker exec -it ocs-demo-b ocs sync setup bastion01`, sonra iki tarafta değişiklik yapıp `ocs sync`.
 - `hub` cluster'ı bilerek kapalı gösterilir. `dev-01` login modundadır ve herhangi bir kullanıcı adı/parola kabul eder.
 
 ## Ek öneriler

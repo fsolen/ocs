@@ -94,11 +94,12 @@ if [[ $ACTION == uninstall ]]; then
     [[ -L $BIN || -f $BIN ]] && rm -f -- "$BIN"
     if [[ $MODE == system ]]; then
         rm -f -- "$HOOK"
-        if [[ -f $UNIT_DIR/ocs-etcd-backup.timer ]]; then
-            systemctl disable --now ocs-etcd-backup.timer >/dev/null 2>&1 || true
-            rm -f -- "$UNIT_DIR"/ocs-etcd-backup.{service,timer}
+        for t in ocs-etcd-backup ocs-sync; do
+            [[ -f $UNIT_DIR/$t.timer ]] || continue
+            systemctl disable --now "$t.timer" >/dev/null 2>&1 || true
+            rm -f -- "$UNIT_DIR/$t.service" "$UNIT_DIR/$t.timer"
             systemctl daemon-reload >/dev/null 2>&1 || true
-        fi
+        done
         ok "cluster folders kept: $ROOT_DIR"
     else
         strip_hook "$HOOK"
@@ -158,6 +159,7 @@ if [[ $MODE == system ]]; then
         JOIN_HINT="  $me: activate the group in open shells with ${B}newgrp $GROUP${Z} (or ocs join), or log in again"
     fi
     command -v git >/dev/null 2>&1 || warn "git not installed: $ROOT_DIR is not versioned (dnf install git, then re-run)"
+    command -v rsync >/dev/null 2>&1 || warn "rsync not installed: needed for 'ocs sync' between bastions (dnf install rsync)"
 
     # daily etcd backup timer
     if [[ ! -e /etc/ocs/backup.env ]]; then

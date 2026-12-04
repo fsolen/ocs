@@ -53,6 +53,13 @@ _OCS_SELF_MTIME=$(_ocs_mtime "$_OCS_SELF")
 : "${OCS_RELEASE_IMAGE:=quay.io/openshift-release-dev/ocp-release}"
 : "${OCS_BACKUP_ROOT:=}"          # etcd backups: <root>/<cluster>/etcd/<ts> (empty: <cluster folder>/backup)
 : "${OCS_BACKUP_KEEP:=30}"        # etcd backups kept per cluster
+: "${OCS_SYNC_DIR:=/var/lib/ocs/sync}"  # sync key, baselines, conflicts/, trash/, log (root only)
+: "${OCS_SYNC_SSH:=ssh}"          # ssh client used by ocs sync
+: "${OCS_SYNC_RSYNC_OPTS:=-aHAX}" # archive + hard links + ACLs + xattrs (delta transfer is rsync's default)
+: "${OCS_SYNC_SETTLE:=15}"        # files written in the last N seconds wait for the next run
+: "${OCS_SYNC_MAX_SKEW:=5}"       # max clock difference between the bastions (seconds)
+: "${OCS_SYNC_MAX_DELETE:=25}"    # refuse a run deleting more than N % of the files (--force)
+: "${OCS_SYNC_KEEP_DAYS:=14}"     # conflicts/ and trash/ retention
 
 # ---------------------------------------------------------------- helpers ---
 
@@ -1921,6 +1928,584 @@ _ocs_migrate() { # cluster src-dir [--ssh-key file] [--version x.y.z] [--apply] 
     printf '   clusters.conf: leave the kubeconfig column of %s empty to use %s/auth/kubeconfig (ocs edit -s)\n' "$name" "$d" >&2
 }
 
+# --------------------------------------------------------------------- sync ---
+#
+# Two-way sync of OCS_ROOT and /etc/ocs between two bastions (rsync over ssh, run as root).
+#
+# Each run, under a lock held on both sides:
+#   1. scan both sides (type, size, mtime, mode, owner, group, link target)
+#   2. compare each side with the common baseline of the last successful run:
+#        changed on one side only          -> copied / deleted on the other side
+#        changed on both, now identical    -> nothing
+#        changed on both, different        -> conflict: newer mtime wins, the loser goes to conflicts/
+#        deleted on one side, changed on other -> the change wins (no data loss)
+#        no baseline (first run)           -> union, newer wins, nothing is deleted
+#   3. deletions are moved to trash/, never removed directly
+#   4. rsync -aHAX of the selected paths only (delta transfer, temp file + rename: no partial files)
+#   5. rescan; paths identical on both sides form the new baseline (stored on both sides).
+#      An interrupted run leaves the old baseline, so the next run simply resumes.
+# Files written in the last OCS_SYNC_SETTLE seconds are left for the next run.
+# A run that would delete more than OCS_SYNC_MAX_DELETE % of the files is refused (--force).
+
+OCS_SYNC_PROTO=1
+
+_ocs_sync_log() { # level message
+    local f=$OCS_SYNC_DIR/sync.log
+    case $1 in
+        err) _ocs_err "$2" ;;
+        warn) _ocs_warn "$2" ;;
+        ok) _ocs_ok "$2" ;;
+        *) [[ -n ${_OCS_SYNC_QUIET:-} ]] || _ocs_info "$2" ;;
+    esac
+    printf '%(%F %T %z)T %-4s %s\n' -1 "$1" "$2" >>"$f" 2>/dev/null
+    command -v logger >/dev/null 2>&1 && logger -t ocs-sync -- "$1: $2" 2>/dev/null
+    return 0
+}
+
+_ocs_sync_env() { # load /etc/ocs/sync.env (never synced: it names the peer)
+    local f=${OCS_SYSTEM_CONFIG%/*}/sync.env line
+    _OCS_SYNC_ENV=$f
+    [[ -r $f ]] || return 0
+    while IFS= read -r line || [[ -n $line ]]; do
+        [[ $line =~ ^[[:space:]]*(OCS_SYNC_[A-Z_]+)=[\"\']?([^\"\']*)[\"\']?[[:space:]]*$ ]] || continue
+        printf -v "${BASH_REMATCH[1]}" '%s' "${BASH_REMATCH[2]}"
+    done <"$f"
+}
+
+_ocs_sync_env_set() { # KEY value  (rewrites one line of sync.env, keeps the rest)
+    local f=$_OCS_SYNC_ENV tmp
+    tmp=$(mktemp "$f.XXXX") || return 1
+    { [[ -r $f ]] && grep -v "^$1=" "$f"; printf '%s=%s\n' "$1" "$2"; } >"$tmp"
+    chmod 0644 "$tmp" && mv -f -- "$tmp" "$f"
+}
+
+_ocs_sync_trees() { _ST_ID=(root etc) _ST_DIR=("${OCS_ROOT%/}" "${OCS_SYSTEM_CONFIG%/*}"); }
+
+_ocs_sync_treedir() { # id -> REPLY
+    local i
+    _ocs_sync_trees
+    for i in "${!_ST_ID[@]}"; do [[ ${_ST_ID[i]} == "$1" ]] && { REPLY=${_ST_DIR[i]}; return 0; }; done
+    return 1
+}
+
+# tree<TAB>path<TAB>type<TAB>size<TAB>mtime<TAB>mode<TAB>user<TAB>group<TAB>link ; "#OK<TAB>tree" after each tree
+_ocs_sync_scan() {
+    local i d bad=$'*[\t\n]*'
+    _ocs_sync_trees
+    for i in "${!_ST_ID[@]}"; do
+        d=${_ST_DIR[i]}
+        [[ -d $d ]] || { printf '#MISSING\t%s\n' "${_ST_ID[i]}"; continue; }
+        find "$d" -mindepth 1 \( -name .ocs-sync -o -name '*.swp' -o -name '*~' -o -name '.*.tmp' \
+            -o -name 'index.lock' -o -name "$bad" -o -path "$d/sync.env" -o -path "$d/sync.env.*" \) -prune \
+            -o -printf "${_ST_ID[i]}\t%P\t%y\t%s\t%T@\t%m\t%u\t%g\t%l\n" || continue
+        printf '#OK\t%s\n' "${_ST_ID[i]}"
+    done
+}
+
+_ocs_sync_lock() { # holder
+    local d=$OCS_SYNC_DIR/lock age now h
+    { mkdir -p "$OCS_SYNC_DIR" && chmod 0700 "$OCS_SYNC_DIR"; } || return 1
+    if ! mkdir "$d" 2>/dev/null; then
+        printf -v now '%(%s)T' -1
+        age=$(stat -c %Y "$d" 2>/dev/null || echo "$now")
+        h=$(cat "$d/holder" 2>/dev/null)
+        # holder is "<host>:<pid>": a run of this host that no longer exists left it behind
+        if [[ ${h%:*} == "$(_ocs_sync_host)" && ${h##*:} =~ ^[0-9]+$ ]] && ! kill -0 "${h##*:}" 2>/dev/null; then
+            age=0
+        fi
+        if ((age == 0 || now - age > 7200)); then
+            rm -rf -- "$d"
+            mkdir "$d" 2>/dev/null || { echo "BUSY"; return 1; }
+        else
+            echo "BUSY $(cat "$d/holder" 2>/dev/null)"
+            return 1
+        fi
+    fi
+    printf '%s\n' "$1" >"$d/holder"
+    echo OK
+}
+
+_ocs_sync_unlock() { # holder
+    local d=$OCS_SYNC_DIR/lock
+    [[ $(cat "$d/holder" 2>/dev/null) == "$1" ]] && rm -rf -- "$d"
+    return 0
+}
+
+_ocs_sync_safe_path() { [[ -n $1 && $1 != /* && /$1/ != */../* && $1 != *$'\n'* ]]; }
+
+# stdin: "del|bak<TAB>tree<TAB>path"; deletions go to trash/<ts>, replaced paths to conflicts/<ts>
+_ocs_sync_ops() { # timestamp
+    local ts=$1 op tree p d src dst moved=0 dlist=()
+    [[ $ts =~ ^[0-9-]+$ ]] || { echo "bad timestamp" >&2; return 1; }
+    while IFS=$'\t' read -r op tree p; do
+        _ocs_sync_treedir "$tree" || continue
+        d=$REPLY
+        _ocs_sync_safe_path "$p" || continue
+        src=$d/$p
+        [[ -e $src || -L $src ]] || continue
+        case $op in
+            bak) dst=$OCS_SYNC_DIR/conflicts/$ts/$tree/$p ;;
+            del)
+                if [[ -d $src && ! -L $src ]]; then dlist+=("$tree/$p"); continue; fi
+                dst=$OCS_SYNC_DIR/trash/$ts/$tree/$p
+                ;;
+            *) continue ;;
+        esac
+        mkdir -p -- "${dst%/*}" && mv -f -- "$src" "$dst" && ((moved++))
+    done
+    # deleted folders: only when empty (anything new inside was kept on purpose)
+    if ((${#dlist[@]})); then
+        while IFS= read -r p; do
+            _ocs_sync_treedir "${p%%/*}" || continue
+            # keep the (empty) folder in trash too, so a restore brings the whole structure back
+            rmdir -- "$REPLY/${p#*/}" 2>/dev/null && ((moved++)) && mkdir -p -- "$OCS_SYNC_DIR/trash/$ts/$p"
+        done < <(printf '%s\n' "${dlist[@]}" | sort -r)
+    fi
+    echo "$moved"
+}
+
+_ocs_sync_gc() { # remove trash/conflicts older than OCS_SYNC_KEEP_DAYS
+    local k
+    for k in trash conflicts; do
+        [[ -d $OCS_SYNC_DIR/$k ]] && find "$OCS_SYNC_DIR/$k" -mindepth 1 -maxdepth 1 -type d \
+            -mtime +"$OCS_SYNC_KEEP_DAYS" -exec rm -rf {} + 2>/dev/null
+    done
+    return 0
+}
+
+_ocs_sync_host() { hostname -f 2>/dev/null || uname -n; }
+
+# Runs on the peer as the forced command of the sync key: only these operations are possible.
+_ocs_sync_agent() {
+    local cmd=${SSH_ORIGINAL_COMMAND:-$*} a last
+    ((EUID == 0)) || { echo "ocs sync-agent must run as root" >&2; return 1; }
+    _ocs_sync_env
+    set -f
+    # shellcheck disable=SC2086
+    set -- $cmd
+    set +f
+    case ${1:-} in
+        hello)
+            printf 'proto=%s version=%s host=%s time=%(%s)T root=%s etc=%s rsync=%s group=%s\n' "$OCS_SYNC_PROTO" \
+                "$OCS_VERSION" "$(_ocs_sync_host)" -1 "$OCS_ROOT" "${OCS_SYSTEM_CONFIG%/*}" \
+                "$(command -v rsync >/dev/null && echo yes || echo no)" \
+                "$({ getent group "$OCS_GROUP" 2>/dev/null || grep "^$OCS_GROUP:" /etc/group; } | cut -d: -f3 | head -1)" ;;
+        scan) _ocs_sync_scan ;;
+        lock) [[ ${2:-} =~ ^[A-Za-z0-9._:-]+$ ]] && _ocs_sync_lock "$2" ;;
+        unlock) [[ ${2:-} =~ ^[A-Za-z0-9._:-]+$ ]] && _ocs_sync_unlock "$2" ;;
+        state-get) [[ ${2:-} =~ ^[A-Za-z0-9._-]+$ ]] && cat -- "$OCS_SYNC_DIR/state.$2" 2>/dev/null; return 0 ;;
+        state-put)
+            [[ ${2:-} =~ ^[A-Za-z0-9._-]+$ ]] || return 1
+            { mkdir -p "$OCS_SYNC_DIR" && chmod 0700 "$OCS_SYNC_DIR"; } && cat >"$OCS_SYNC_DIR/state.$2.new" &&
+                mv -f -- "$OCS_SYNC_DIR/state.$2.new" "$OCS_SYNC_DIR/state.$2" && echo OK ;;
+        ops) _ocs_sync_ops "${2:-}" ;;
+        gc) _ocs_sync_gc ;;
+        rsync)
+            # only rsync servers on the synced trees, backups only below OCS_SYNC_DIR
+            [[ ${2:-} == --server ]] || { echo "refused" >&2; return 1; }
+            last=${*: -1}; last=${last%/}
+            [[ $last == "${OCS_ROOT%/}" || $last == "${OCS_SYSTEM_CONFIG%/*}" ]] || { echo "refused path $last" >&2; return 1; }
+            for a; do
+                [[ $a == --backup-dir=* && ${a#*=} != "$OCS_SYNC_DIR"/* ]] && { echo "refused backup dir" >&2; return 1; }
+            done
+            exec "$@" ;;
+        *) echo "ocs sync-agent: refused '${cmd:0:60}'" >&2; return 1 ;;
+    esac
+}
+
+_ocs_sync_sshcmd() { # -> _SSH (array) and _SSH_STR (for rsync -e)
+    # shellcheck disable=SC2206
+    _SSH=($OCS_SYNC_SSH -i "$OCS_SYNC_DIR/id_ed25519" -o BatchMode=yes -o IdentitiesOnly=yes
+        -o StrictHostKeyChecking=accept-new -o UserKnownHostsFile="$OCS_SYNC_DIR/known_hosts"
+        -o ConnectTimeout=15 -o ServerAliveInterval=15 -o ServerAliveCountMax=4
+        -o ControlMaster=auto -o ControlPath="$OCS_SYNC_DIR/cm-%r@%h:%p" -o ControlPersist=120)
+    printf -v _SSH_STR '%q ' "${_SSH[@]}"
+}
+
+_ocs_sync_peer() { "${_SSH[@]}" "root@$_OCS_PEER" "$@"; }
+
+# awk signature of a scan line: content + metadata (directory mtimes are ignored)
+_OCS_SYNC_AWK_SIG='function sg(t,s,m,mo,u,g,l,  x){ if(t=="d") return t"|"mo"|"u"|"g; if(t=="l") return t"|"u"|"g"|"l;
+  x=m; sub(/\..*/,"",x); return t"|"s"|"x"|"mo"|"u"|"g }'
+
+_ocs_sync_plan() { # base local remote now localwins-on-tie
+    awk -F'\t' -v now="$4" -v settle="$OCS_SYNC_SETTLE" -v tie="$5" "$_OCS_SYNC_AWK_SIG"'
+    { f = (FILENAME==ARGV[1]) ? 1 : (FILENAME==ARGV[2]) ? 2 : 3 }
+    /^#/ { next }
+    { k=$1"\t"$2; K[k]=1 }
+    f==1 { B[k]=sg($3,$4,$5,$6,$7,$8,$9); next }
+    f==2 { L[k]=sg($3,$4,$5,$6,$7,$8,$9); LT[k]=$3; LM[k]=$5+0; next }
+    f==3 { R[k]=sg($3,$4,$5,$6,$7,$8,$9); RT[k]=$3; RM[k]=$5+0; next }
+    END {
+      for (k in K) {
+        b=(k in B)?B[k]:""; l=(k in L)?L[k]:""; r=(k in R)?R[k]:""
+        lc=(l!=b); rc=(r!=b)
+        if (!lc && !rc) continue
+        if (lc && rc && l==r) continue
+        if ((lc && LT[k]=="f" && LM[k]>now-settle) || (rc && RT[k]=="f" && RM[k]>now-settle)) { print "skip\t"k; continue }
+        if (lc && !rc) {
+          if (l=="") print "rdel\t"k
+          else { if (r!="" && RT[k]!=LT[k]) print "rbak\t"k; print "push\t"k }
+          continue
+        }
+        if (rc && !lc) {
+          if (r=="") print "ldel\t"k
+          else { if (l!="" && RT[k]!=LT[k]) print "lbak\t"k; print "pull\t"k }
+          continue
+        }
+        if (l=="") { print "pull\t"k; continue }
+        if (r=="") { print "push\t"k; continue }
+        if (LM[k]>RM[k] || (LM[k]==RM[k] && tie)) { if (RT[k]!=LT[k]) print "rbak\t"k; print "pushc\t"k }
+        else { if (RT[k]!=LT[k]) print "lbak\t"k; print "pullc\t"k }
+      }
+    }' "$1" "$2" "$3"
+}
+
+# new baseline: paths identical on both sides; keep the old entry where they still differ
+_ocs_sync_newstate() { # base local remote
+    awk -F'\t' "$_OCS_SYNC_AWK_SIG"'
+    { f = (FILENAME==ARGV[1]) ? 1 : (FILENAME==ARGV[2]) ? 2 : 3 }
+    /^#/ { next }
+    { k=$1"\t"$2 }
+    f==1 { BL[k]=$0; next }
+    f==2 { LL[k]=$0; LS[k]=sg($3,$4,$5,$6,$7,$8,$9); K[k]=1; next }
+    f==3 { RS[k]=sg($3,$4,$5,$6,$7,$8,$9); K[k]=1; next }
+    END {
+      for (k in K) {
+        if ((k in LS) && (k in RS) && LS[k]==RS[k]) print LL[k]
+        else if (k in BL) print BL[k]
+      }
+    }' "$1" "$2" "$3"
+}
+
+_ocs_sync_usage() {
+    cat <<EOF
+usage: ocs sync [peer] [--dry-run] [--force] [-q]   two-way sync with the peer (default: peer from sync.env)
+       ocs sync setup <peer> [--interval MIN]       key + authorization on the peer, timer (run on both bastions)
+       ocs sync interval <MIN>                      change the timer interval
+       ocs sync status                              last run, timer, recent log
+       ocs sync conflicts                           conflict / trash copies (kept $OCS_SYNC_KEEP_DAYS days)
+  synced : ${OCS_ROOT%/}  ${OCS_SYSTEM_CONFIG%/*} (except sync.env)
+  state  : $OCS_SYNC_DIR
+EOF
+}
+
+_ocs_sync() {
+    _ocs_sync_env
+    case ${1:-} in
+        setup) shift; _ocs_sync_setup "$@" ;;
+        interval) shift; _ocs_sync_interval "$@" ;;
+        status) _ocs_sync_status ;;
+        conflicts) _ocs_sync_conflicts ;;
+        -h | --help | help) _ocs_sync_usage ;;
+        *) _ocs_sync_run "$@" ;;
+    esac
+}
+
+_ocs_sync_run() { # [peer] [--dry-run] [--force] [-q]
+    local peer=${OCS_SYNC_PEER:-} dry=0 force=0 me hello kv t0 t1 rt skew rproto rhost rroot retc tmp ts holder
+    local lgen rgen tie=0 n_del n_base pct i tree d k rc=0 res failed=0 a
+    local -A cnts=()
+    while (($#)); do
+        case $1 in
+            -n | --dry-run) dry=1 ;;
+            -f | --force) force=1 ;;
+            -q | --quiet) _OCS_SYNC_QUIET=1 ;;
+            -*) _ocs_sync_usage >&2; return 2 ;;
+            *) peer=$1 ;;
+        esac
+        shift
+    done
+    ((EUID == 0)) || { _ocs_err "ocs sync must run as root (sudo ocs sync)"; return 1; }
+    [[ -n $peer ]] || { _ocs_err "no peer: ocs sync <host> or ocs sync setup <host>"; return 2; }
+    [[ $peer =~ ^[A-Za-z0-9._-]+$ ]] || { _ocs_err "bad peer name '$peer'"; return 2; }
+    command -v rsync >/dev/null 2>&1 || { _ocs_err "rsync not installed"; return 1; }
+    [[ -r $OCS_SYNC_DIR/id_ed25519 ]] || { _ocs_err "no sync key: run ocs sync setup $peer"; return 1; }
+    _OCS_PEER=$peer
+    _ocs_sync_sshcmd
+    me=$(_ocs_sync_host)
+
+    printf -v t0 '%(%s)T' -1
+    if command -v timeout >/dev/null 2>&1; then
+        hello=$(timeout 30 "${_SSH[@]}" -o ControlMaster=no -o ControlPath=none "root@$_OCS_PEER" hello 2>&1)
+    else
+        hello=$(_ocs_sync_peer hello 2>&1)
+    fi || { _ocs_sync_log err "$peer unreachable${hello:+: ${hello##*$'\n'}}"; return 1; }
+    printf -v t1 '%(%s)T' -1
+    for kv in $hello; do
+        case $kv in
+            proto=*) rproto=${kv#*=} ;; time=*) rt=${kv#*=} ;; host=*) rhost=${kv#*=} ;;
+            root=*) rroot=${kv#*=} ;; etc=*) retc=${kv#*=} ;; rsync=no) _ocs_sync_log err "$peer: rsync not installed"; return 1 ;;
+        esac
+    done
+    [[ ${rproto:-} == "$OCS_SYNC_PROTO" ]] || { _ocs_sync_log err "$peer: incompatible ocs (sync protocol ${rproto:-?}); update both bastions"; return 1; }
+    [[ $rroot == "${OCS_ROOT%/}" && $retc == "${OCS_SYSTEM_CONFIG%/*}" ]] ||
+        { _ocs_sync_log err "$peer uses other paths ($rroot, $retc)"; return 1; }
+    [[ $rhost =~ ^[A-Za-z0-9._-]+$ && $rhost != "$me" ]] || { _ocs_sync_log err "$peer reports host '$rhost' (same host?)"; return 1; }
+    skew=$((rt - (t0 + t1) / 2)); skew=${skew#-}
+    ((skew <= OCS_SYNC_MAX_SKEW)) || { _ocs_sync_log err "clock difference to $peer is ${skew}s (max $OCS_SYNC_MAX_SKEW): fix time sync (chrony) first"; return 1; }
+
+    holder="$me:$$"
+    res=$(_ocs_sync_lock "$holder") || { _ocs_sync_log info "local sync already running (${res#BUSY }), skipped"; return 0; }
+    res=$(_ocs_sync_peer lock "$holder") || {
+        _ocs_sync_unlock "$holder"
+        _ocs_sync_log info "$peer is busy (${res#BUSY }), skipped"
+        return 0
+    }
+    tmp=$(mktemp -d "$OCS_SYNC_DIR/run.XXXX") || return 1
+    # shellcheck disable=SC2064
+    trap "_ocs_sync_peer unlock '$holder' >/dev/null 2>&1; _ocs_sync_unlock '$holder'; rm -rf -- '$tmp'; trap - RETURN INT TERM" RETURN
+    trap 'return 130' INT TERM
+
+    # baseline: the newer of the two copies (an interrupted run may have written only one)
+    cat -- "$OCS_SYNC_DIR/state.$rhost" >"$tmp/base.l" 2>/dev/null || : >"$tmp/base.l"
+    _ocs_sync_peer state-get "$me" >"$tmp/base.r" 2>/dev/null || : >"$tmp/base.r"
+    lgen=$(sed -n '1s/^#gen\t//p' "$tmp/base.l"); rgen=$(sed -n '1s/^#gen\t//p' "$tmp/base.r")
+    if ((${rgen:-0} > ${lgen:-0})); then cp -- "$tmp/base.r" "$tmp/base"; else cp -- "$tmp/base.l" "$tmp/base"; fi
+
+    _ocs_sync_scan >"$tmp/l"
+    _ocs_sync_peer scan >"$tmp/r" || { _ocs_sync_log err "remote scan failed"; return 1; }
+    for a in l r; do
+        if grep -q '^#MISSING' "$tmp/$a" || (($(grep -c '^#OK' "$tmp/$a") != 2)); then
+            _ocs_sync_log err "incomplete scan on $([[ $a == l ]] && echo "$me" || echo "$peer") (missing folder / mount?): nothing done"
+            return 1
+        fi
+    done
+
+    printf -v ts '%(%Y%m%d-%H%M%S)T' -1
+    [[ $me < $rhost ]] && tie=1
+    _ocs_sync_plan "$tmp/base" "$tmp/l" "$tmp/r" "$t1" "$tie" | sort -t$'\t' -k2,2 -k3,3 >"$tmp/plan"
+    while IFS=$'\t' read -r a _; do cnts[$a]=$((${cnts[$a]:-0} + 1)); done <"$tmp/plan"
+
+    n_base=$(grep -vc '^#' "$tmp/base")
+    n_del=$((${cnts[ldel]:-0} + ${cnts[rdel]:-0}))
+    # without a baseline nothing can have been deleted: a delete in the plan is a bug, never act on it
+    if ((n_base == 0 && n_del)); then
+        _ocs_sync_log err "internal error: deletions planned without a baseline, nothing done"
+        return 1
+    fi
+    # a whole top-level folder (a cluster) disappearing is never taken over silently
+    k=$(awk -F'\t' '($1=="ldel" || $1=="rdel") && $2=="root" && $3 !~ /\// {print $3}' "$tmp/plan" | tr '\n' ' ')
+    if [[ -n $k ]] && ((!force)); then
+        _ocs_sync_log err "folder(s) $k deleted on one side: refusing to delete them on the other. If intended: ocs sync $peer --force"
+        return 1
+    fi
+    for a in l r; do
+        k=${cnts[${a}del]:-0}
+        n_del=$(grep -vc '^#' "$tmp/$a")
+        pct=$((n_del ? k * 100 / n_del : 100))
+        if ((k > 20 && pct > OCS_SYNC_MAX_DELETE && !force)); then
+            _ocs_sync_log err "refusing to delete $k of $n_del paths on $([[ $a == l ]] && echo "$me" || echo "$peer") (${pct}% > ${OCS_SYNC_MAX_DELETE}%). Check both sides, then: ocs sync $peer --force"
+            return 1
+        fi
+    done
+
+    printf -v res 'push %s, pull %s, delete here %s / there %s, conflicts %s, waiting %s' \
+        $((${cnts[push]:-0} + ${cnts[pushc]:-0})) $((${cnts[pull]:-0} + ${cnts[pullc]:-0})) "${cnts[ldel]:-0}" \
+        "${cnts[rdel]:-0}" $((${cnts[pushc]:-0} + ${cnts[pullc]:-0})) "${cnts[skip]:-0}"
+    if ((dry)); then
+        printf '%s⎈ ocs sync %s ⇄ %s%s  (dry run: %s)\n' "$_oc_c" "$me" "$rhost" "$_oc_0" "$res" >&2
+        while IFS=$'\t' read -r a tree k; do
+            _ocs_sync_treedir "$tree"; d=$REPLY
+            case $a in
+                push) printf '  %s→%s %s/%s\n' "$_oc_g" "$_oc_0" "$d" "$k" ;;
+                pull) printf '  %s←%s %s/%s\n' "$_oc_g" "$_oc_0" "$d" "$k" ;;
+                pushc) printf '  %s→ conflict, this side newer%s %s/%s\n' "$_oc_y" "$_oc_0" "$d" "$k" ;;
+                pullc) printf '  %s← conflict, %s newer%s %s/%s\n' "$_oc_y" "$peer" "$_oc_0" "$d" "$k" ;;
+                ldel) printf '  %s✗ delete here%s %s/%s\n' "$_oc_r" "$_oc_0" "$d" "$k" ;;
+                rdel) printf '  %s✗ delete on %s%s %s/%s\n' "$_oc_r" "$peer" "$_oc_0" "$d" "$k" ;;
+                skip) printf '  %s… being written, next run%s %s/%s\n' "$_oc_d" "$_oc_0" "$d" "$k" ;;
+            esac
+        done <"$tmp/plan"
+        return 0
+    fi
+
+    # 1. replaced paths and deletions (to conflicts/ and trash/)
+    awk -F'\t' '$1=="lbak"{print "bak\t"$2"\t"$3} $1=="ldel"{print "del\t"$2"\t"$3}' "$tmp/plan" >"$tmp/ops.l"
+    awk -F'\t' '$1=="rbak"{print "bak\t"$2"\t"$3} $1=="rdel"{print "del\t"$2"\t"$3}' "$tmp/plan" >"$tmp/ops.r"
+    [[ -s $tmp/ops.l ]] && _ocs_sync_ops "$ts" <"$tmp/ops.l" >/dev/null
+    [[ -s $tmp/ops.r ]] && { _ocs_sync_peer ops "$ts" <"$tmp/ops.r" >/dev/null || failed=1; }
+
+    # 2. transfers: per tree and direction; conflict winners keep the loser in conflicts/
+    _ocs_sync_trees
+    for i in "${!_ST_ID[@]}"; do
+        tree=${_ST_ID[i]} d=${_ST_DIR[i]}
+        for a in push pushc pull pullc; do
+            awk -F'\t' -v a="$a" -v t="$tree" '$1==a && $2==t {print $3}' "$tmp/plan" >"$tmp/list"
+            [[ -s $tmp/list ]] || continue
+            local -a ro=()
+            # shellcheck disable=SC2206
+            ro=($OCS_SYNC_RSYNC_OPTS --files-from="$tmp/list" -e "$_SSH_STR")
+            [[ $a == *c ]] && ro+=(--backup --backup-dir="$OCS_SYNC_DIR/conflicts/$ts/$tree")
+            if [[ $a == push* ]]; then
+                rsync "${ro[@]}" -- "$d/" "root@$peer:$d/" 2>>"$tmp/rsync.err"
+            else
+                rsync "${ro[@]}" -- "root@$peer:$d/" "$d/" 2>>"$tmp/rsync.err"
+            fi
+            rc=$?
+            # 24: a source file vanished meanwhile (picked up next run)
+            ((rc == 0 || rc == 24)) || failed=1
+        done
+    done
+    [[ -s $tmp/rsync.err ]] && _ocs_sync_log warn "rsync: $(grep -v '^$' "$tmp/rsync.err" | tail -3 | tr '\n' ' ')"
+
+    # 3. new baseline from what is now identical on both sides
+    _ocs_sync_scan >"$tmp/l2"
+    if _ocs_sync_peer scan >"$tmp/r2" && (($(grep -c '^#OK' "$tmp/r2") == 2 && $(grep -c '^#OK' "$tmp/l2") == 2)); then
+        { printf '#gen\t%(%s)T\n' -1; _ocs_sync_newstate "$tmp/base" "$tmp/l2" "$tmp/r2"; } >"$tmp/state"
+        cp -f -- "$tmp/state" "$OCS_SYNC_DIR/state.$rhost.new" && mv -f -- "$OCS_SYNC_DIR/state.$rhost.new" "$OCS_SYNC_DIR/state.$rhost"
+        _ocs_sync_peer state-put "$me" <"$tmp/state" >/dev/null || failed=1
+    else
+        failed=1
+    fi
+    _ocs_sync_gc
+    _ocs_sync_peer gc >/dev/null 2>&1
+    {
+        printf 'time=%(%F %T %z)T\npeer=%s\nresult=%s\n' -1 "$peer" "$([[ $failed == 0 ]] && echo ok || echo failed)"
+        printf 'summary=%s\n' "$res"
+    } >"$OCS_SYNC_DIR/last"
+    if ((failed)); then
+        _ocs_sync_log err "sync with $peer incomplete ($res); retried next run"
+        return 1
+    fi
+    if [[ -s $tmp/plan ]]; then
+        _ocs_sync_log ok "sync with $peer: $res"
+        ((${cnts[pushc]:-0} + ${cnts[pullc]:-0})) && _ocs_sync_log warn "conflicts resolved (newer wins), losers in $OCS_SYNC_DIR/conflicts/$ts"
+    else
+        _ocs_sync_log ok "sync with $peer: in sync"
+    fi
+    return 0
+}
+
+_ocs_sync_timer_write() { # interval-minutes
+    local u=/etc/systemd/system bin
+    bin=$(command -v ocs 2>/dev/null || echo /usr/local/bin/ocs)
+    [[ $bin == /* ]] || bin=/usr/local/bin/ocs
+    if [[ ! -d $u ]]; then
+        _ocs_warn "no systemd: add a cron entry instead:  */$1 * * * * root $bin sync -q"
+        return 0
+    fi
+    cat >"$u/ocs-sync.service" <<EOF
+[Unit]
+Description=ocs: two-way sync of $OCS_ROOT and ${OCS_SYSTEM_CONFIG%/*} with the peer bastion
+Wants=network-online.target
+After=network-online.target
+
+[Service]
+Type=oneshot
+Environment=HOME=/root NO_COLOR=1
+ExecStart=$bin sync -q
+Nice=10
+IOSchedulingClass=idle
+EOF
+    cat >"$u/ocs-sync.timer" <<EOF
+[Unit]
+Description=ocs sync every $1 minute(s)
+
+[Timer]
+OnBootSec=5min
+OnUnitActiveSec=${1}min
+RandomizedDelaySec=30
+Persistent=true
+
+[Install]
+WantedBy=timers.target
+EOF
+    if [[ -d /run/systemd/system ]]; then
+        systemctl daemon-reload && systemctl enable ocs-sync.timer >/dev/null 2>&1 && systemctl restart ocs-sync.timer &&
+            _ocs_ok "timer ocs-sync.timer: every $1 min" || _ocs_warn "could not enable ocs-sync.timer"
+    else
+        _ocs_warn "systemd not running: units written to $u, timer not active"
+    fi
+}
+
+_ocs_sync_interval() { # minutes
+    ((EUID == 0)) || { _ocs_err "run as root"; return 1; }
+    [[ ${1:-} =~ ^[0-9]+$ ]] && (($1 >= 1 && $1 <= 1440)) || { _ocs_err "usage: ocs sync interval <minutes 1-1440>"; return 2; }
+    _ocs_sync_env_set OCS_SYNC_INTERVAL "$1" || return 1
+    _ocs_sync_timer_write "$1"
+}
+
+_ocs_sync_setup() { # peer [--interval MIN]
+    local peer='' iv=${OCS_SYNC_INTERVAL:-60} me pub line bin out
+    while (($#)); do
+        case $1 in
+            --interval) iv=${2:-}; shift ;;
+            -*) _ocs_sync_usage >&2; return 2 ;;
+            *) peer=$1 ;;
+        esac
+        shift
+    done
+    ((EUID == 0)) || { _ocs_err "run as root: sudo ocs sync setup <peer>"; return 1; }
+    [[ $peer =~ ^[A-Za-z0-9._-]+$ ]] || { _ocs_sync_usage >&2; return 2; }
+    [[ $iv =~ ^[0-9]+$ ]] && ((iv >= 1 && iv <= 1440)) || { _ocs_err "--interval: minutes 1-1440"; return 2; }
+    for bin in rsync ssh-keygen find; do command -v "$bin" >/dev/null 2>&1 || { _ocs_err "$bin not installed"; return 1; }; done
+    find /dev/null -maxdepth 0 -printf '' 2>/dev/null || { _ocs_err "GNU find required (findutils)"; return 1; }
+    me=$(_ocs_sync_host)
+    { mkdir -p "$OCS_SYNC_DIR" && chmod 0700 "$OCS_SYNC_DIR"; } || return 1
+    [[ -r $OCS_SYNC_DIR/id_ed25519 ]] || ssh-keygen -q -t ed25519 -N '' -C "ocs-sync@$me" -f "$OCS_SYNC_DIR/id_ed25519" || return 1
+    pub=$(<"$OCS_SYNC_DIR/id_ed25519.pub")
+    bin=$(command -v ocs 2>/dev/null || echo /usr/local/bin/ocs)
+    [[ $bin == /* ]] || bin=/usr/local/bin/ocs
+    line="command=\"$bin sync-agent\",no-pty,no-port-forwarding,no-agent-forwarding,no-X11-forwarding $pub"
+
+    _ocs_info "authorizing $me on root@$peer (uses your current ssh access; may ask for a password)"
+    # shellcheck disable=SC2086
+    if ! $OCS_SYNC_SSH -o StrictHostKeyChecking=accept-new -o UserKnownHostsFile="$OCS_SYNC_DIR/known_hosts" "root@$peer" \
+        "umask 077; mkdir -p ~/.ssh; f=~/.ssh/authorized_keys; touch \$f; grep -vF 'ocs-sync@$me' \$f >\$f.ocs; printf '%s\n' '$line' >>\$f.ocs; mv -f \$f.ocs \$f; command -v restorecon >/dev/null 2>&1 && restorecon -R ~/.ssh; true"; then
+        _ocs_warn "could not log in as root@$peer. Add this line to /root/.ssh/authorized_keys on $peer, then re-run:"
+        printf '%s\n' "$line" >&2
+        return 1
+    fi
+    _OCS_PEER=$peer
+    _ocs_sync_sshcmd
+    out=$(_ocs_sync_peer hello 2>&1) || { _ocs_err "key works not yet: $out"; return 1; }
+    [[ $out == *"proto=$OCS_SYNC_PROTO "* ]] || { _ocs_err "$peer runs an incompatible ocs: $out (update it first)"; return 1; }
+    _ocs_ok "sync key authorized on $peer (forced command: ocs sync-agent)"
+    [[ " $out " == *" group=$({ getent group "$OCS_GROUP" 2>/dev/null || grep "^$OCS_GROUP:" /etc/group; } | cut -d: -f3 | head -1) "* ]] ||
+        _ocs_warn "group $OCS_GROUP has a different GID on $peer: owners are mapped by name, keep users/groups identical on both"
+
+    _ocs_sync_env_set OCS_SYNC_PEER "$peer" && _ocs_sync_env_set OCS_SYNC_INTERVAL "$iv" || return 1
+    _ocs_sync_timer_write "$iv"
+    cat >&2 <<EOF
+   next:
+     on $peer:  sudo ocs sync setup $me --interval $iv
+     here:      sudo ocs sync --dry-run   then   sudo ocs sync
+EOF
+}
+
+_ocs_sync_status() {
+    local f=$OCS_SYNC_DIR/last line
+    printf '%s⎈ ocs sync%s  peer: %s%s%s  interval: %s min\n' "$_oc_c" "$_oc_0" "$_oc_b" "${OCS_SYNC_PEER:-not set up}" "$_oc_0" "${OCS_SYNC_INTERVAL:-?}"
+    if [[ -r $f ]]; then
+        while IFS='=' read -r k line; do
+            case $k in
+                result) [[ $line == ok ]] && line="${_oc_g}✓ ok${_oc_0}" || line="${_oc_r}✗ $line${_oc_0}" ;;
+            esac
+            printf '   %-8s %s\n' "$k" "$line"
+        done <"$f"
+    elif [[ ! -r $OCS_SYNC_DIR/sync.log ]]; then
+        printf '   %sno run yet (state is root-only: sudo ocs sync status)%s\n' "$_oc_d" "$_oc_0"
+    fi
+    command -v systemctl >/dev/null 2>&1 && [[ -d /run/systemd/system ]] &&
+        systemctl list-timers ocs-sync.timer --no-pager 2>/dev/null | sed -n '2p' | sed 's/^/   next     /'
+    [[ -r $OCS_SYNC_DIR/sync.log ]] && { printf '   %slast log lines:%s\n' "$_oc_d" "$_oc_0"; tail -n 5 "$OCS_SYNC_DIR/sync.log" | sed 's/^/     /'; }
+    return 0
+}
+
+_ocs_sync_conflicts() {
+    local k d
+    for k in conflicts trash; do
+        [[ -d $OCS_SYNC_DIR/$k ]] || continue
+        for d in "$OCS_SYNC_DIR/$k"/*/; do
+            [[ -d $d ]] || continue
+            printf '%s%s %s%s\n' "$_oc_b" "$k" "${d%/}" "$_oc_0"
+            (cd "$d" && find . -type f -o -type l) | sed 's#^\./#   #'
+        done
+    done
+    printf '%srestore: cp -a <copy> <original path>   (kept %s days)%s\n' "$_oc_d" "$OCS_SYNC_KEEP_DAYS" "$_oc_0"
+}
+
 # ---------------------------------------------------------------- misc ---
 
 _ocs_audit() { # action cluster [extra key=value]
@@ -2009,6 +2594,8 @@ ${b}${c}⎈ ocs${z} ${d}v$OCS_VERSION — OpenShift Cluster Switcher${z}
   ${b}ocs fix-perms${z} [name|--all]  group-share a folder ($OCS_GROUP)
   ${b}sudo ocs root-setup${z} [user]  create/repair $OCS_ROOT (group, git); adds [user] to $OCS_GROUP
   ${b}ocs join${z}                  add yourself to $OCS_GROUP (sudo) and activate it in this shell
+  ${b}ocs sync${z} [peer] [--dry-run] | setup <peer> [--interval MIN] | interval MIN | status | conflicts
+                            two-way sync of $OCS_ROOT and ${OCS_SYSTEM_CONFIG%/*} with the other bastion (root)
   ${b}ocs history${z} [-n N] [-c cluster] [-g text] [-v]
                             command log (ocs + all commands while a cluster is selected)
   ${b}ocs version${z}               installed version and the file this shell has loaded
@@ -2074,6 +2661,8 @@ ocs() {
         version | -v | --version) echo "ocs $OCS_VERSION ($_OCS_SELF)" ;;
         reload) _ocs_reload ;;
         history | hist) _ocs_history "$@" ;;
+        sync) _ocs_sync "$@" ;;
+        sync-agent) _ocs_sync_agent "$@" ;;
         cd) _ocs_cd "$@" ;;
         dir) _ocs_dir "$@" ;;
         init) _ocs_init "$@" ;;
@@ -2302,7 +2891,7 @@ _ocs_prompt_install() {
 
 _ocs_complete() {
     local cur=${COMP_WORDS[COMP_CWORD]} prev=${COMP_WORDS[COMP_CWORD - 1]}
-    local cmds='-m select ls status current ns login logout run each shell off edit cd dir init prepare migrate tools ssh apply backup fix-perms history join reload version help'
+    local cmds='-m select ls status current ns login logout run each shell off edit cd dir init prepare migrate tools ssh apply backup fix-perms history sync join reload version help'
     _ocs_load quiet 2>/dev/null
     if ((COMP_CWORD == 1)); then
         mapfile -t COMPREPLY < <(compgen -W "$cmds ${_OCS_N[*]}" -- "$cur")
@@ -2314,6 +2903,7 @@ _ocs_complete() {
             login) mapfile -t COMPREPLY < <(compgen -W "--all -e -m ${_OCS_N[*]}" -- "$cur") ;;
             cd | dir | prepare | migrate | fix-perms | init) mapfile -t COMPREPLY < <(compgen -W "${_OCS_N[*]}" -- "$cur") ;;
             backup) mapfile -t COMPREPLY < <(compgen -W 'etcd' -- "$cur") ;;
+            sync) mapfile -t COMPREPLY < <(compgen -W 'setup interval status conflicts --dry-run --force' -- "$cur") ;;
             ssh) _ocs_has_kctl && mapfile -t COMPREPLY < <(compgen -W "$(_ocs_kctl get nodes -o name --request-timeout=2s 2>/dev/null | sed 's#^node/##')" -- "$cur") ;;
             apply) [[ -n ${OCS_CLUSTER:-} && -d $OCS_ROOT/$OCS_CLUSTER/manifests ]] &&
                 mapfile -t COMPREPLY < <(cd "$OCS_ROOT/$OCS_CLUSTER/manifests" && compgen -f -- "$cur") ;;
@@ -2359,6 +2949,8 @@ if [[ ${BASH_SOURCE[0]} == "$0" ]]; then
     _ocs_session
     _ocs_owner
     _OCS_EXEC=1 _OCS_EXEC_T0=$SECONDS _OCS_EXEC_CMD="ocs $*"
+    # the peer's sync agent is called many times per run: not a user command
+    [[ ${1:-} == sync-agent ]] && _OCS_EXEC_CMD=''
     ocs "$@"
     _rc=$?
     _ocs_hist_exec "$_rc"

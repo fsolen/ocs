@@ -2,7 +2,18 @@
 # Build-time setup of the ocs demo image (runs as root).
 set -eu
 
-apk add -q --no-cache bash bash-completion curl fzf python3 less ncurses git openssh-keygen coreutils >/dev/null
+apk add -q --no-cache bash bash-completion curl fzf python3 less ncurses git openssh-keygen coreutils \
+    openssh rsync findutils acl >/dev/null
+# real ssh for ocs sync between the two demo bastions; /usr/bin/ssh becomes the node mock below
+mv /usr/bin/ssh /usr/bin/ssh.real
+ssh-keygen -A >/dev/null
+sed -i 's/^#*PermitRootLogin.*/PermitRootLogin prohibit-password/' /etc/ssh/sshd_config
+sed -i 's/^root:[^:]*:/root:*:/' /etc/shadow
+# bootstrap root key shared by both demo bastions (stands in for the admin's own ssh access)
+mkdir -p /root/.ssh && chmod 0700 /root/.ssh
+ssh-keygen -q -t ed25519 -N '' -C bootstrap -f /root/.ssh/id_ed25519
+cp /root/.ssh/id_ed25519.pub /root/.ssh/authorized_keys
+printf 'Host *\n  StrictHostKeyChecking accept-new\n' >/root/.ssh/config
 
 install -m 0755 /src/demo/mock-oc /usr/bin/oc
 install -m 0755 /src/demo/mock-ssh /usr/bin/ssh
@@ -11,6 +22,7 @@ install -d -m 1777 /var/tmp/mockcluster /var/tmp/mocknodes
 install -d /etc/ocs
 install -m 0644 /src/demo/clusters.conf /etc/ocs/clusters.conf
 /src/install.sh -s >/dev/null 2>&1
+echo 'OCS_SYNC_SSH=/usr/bin/ssh.real' >/etc/ocs/sync.env
 # shells source ocs from ~/.bashrc below; avoid double sourcing via profile.d
 rm -f /etc/profile.d/ocs.sh
 
