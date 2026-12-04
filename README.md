@@ -180,7 +180,7 @@ files `g+rw`). The root directory is a git repo; only `install/` and `manifests/
 | `ocs cd [name] [subdir]` / `ocs dir [name]` | Changes to the cluster directory / prints its path |
 | `ocs ssh [node] [command]` | `core@<InternalIP>` with the active cluster's key. The node name can be full/partial (`master-0`); if omitted, a picker with role and status opens. The key is used from a session-private `0600` copy (OpenSSH rejects group-readable keys) |
 | `ocs apply [-y] [path...]` | Shows `oc diff` for `manifests/` (or the given subpath), asks for confirmation, runs `oc apply`. On prod the cluster name must be typed; warns about reboots for MachineConfig/MCP changes |
-| `ocs backup etcd [name\|--all] [--keep N]` | Runs `cluster-backup.sh` on a Ready control-plane node, pulls the result via ssh to `<backup root>/<name>/etcd/<date>/`, keeps the last N (default 30) |
+| `ocs backup etcd [name\|--all] [--keep N] [--with-current-user]` | Runs `cluster-backup.sh` on a Ready control-plane node, pulls the result via ssh to `<backup root>/<name>/etcd/<date>/`, keeps the last N (default 30) |
 | `ocs migrate <name> <old-dir> [--ssh-key f] [--version v] [--apply\|--link]` | Recognizes an old install directory (auth/, install-config*, metadata.json, state, *.ign, openshift/, ssh keys) and shows the plan first. `--apply` copies; `--link` additionally renames the old directory to `<dir>.pre-ocs-<date>` and puts a symlink in its place. Pull secret and BMC passwords are separated into `secrets/` |
 | `ocs fix-perms [name\|--all]` | Group/permission repair (`sudo` for files owned by others) |
 | `ocs join` / `sudo ocs root-setup [user]` | Join the group (sudo, active immediately via `newgrp`) / create-repair the root directory and add the user to the group |
@@ -194,13 +194,19 @@ ocs backup etcd set-timer -s ist      # this bastion: clusters in site ist (chec
 ocs backup etcd status [-s ist]       # per cluster: time, last backup, today's status
 ocs backup etcd -s ist [-e prod]      # manual: all matching clusters, one after another
 ocs backup etcd prod-ist              # manual: single cluster      (shortcuts: ocs etcd backup ..., ocs etcdbackup ...)
+ocs backup etcd prod-ist --with-current-user   # manual: with this shell's login instead of auth/kubeconfig
 ocs backup etcd unset-timer
 ```
 
 - On each tick the timer runs `ocs backup etcd --due -s <site>`: clusters whose time has passed and that have no backup since that time
   are backed up one after another (not simultaneously). A backup missed while the bastion was down is taken when it comes back up; a failed
   backup is retried on later ticks (at most `OCS_BACKUP_RETRIES=3` per day).
-- Backups are always taken with `/opt/openshift/<cluster>/auth/kubeconfig` and the `ssh/` key (not personal logins).
+- Backups are taken with `/opt/openshift/<cluster>/auth/kubeconfig` and the `ssh/` key. The kubeconfig is only used to
+  find a Ready control-plane node; the snapshot itself is taken over ssh with the cluster key.
+- `--with-current-user` (manual runs only, not with `--due`): the node is looked up with the credentials of this shell
+  instead — the active cluster's KUBECONFIG, or this terminal session's `ocs login` for other clusters. Useful when
+  `auth/kubeconfig` is missing or expired. The user must be allowed to list nodes (e.g. `cluster-reader`); the user
+  name is shown and written to the audit log (~/.local/state/ocs/audit.log, syslog tag ocs). Clusters without a session login fail with a hint to `ocs login`.
 - `/etc/ocs/backup.env` (not synced): `OCS_BACKUP_ROOT` (e.g. NFS, `<root>/<cluster>/etcd/<date>`),
   `OCS_BACKUP_KEEP=30`, `OCS_BACKUP_RETRIES=3`. Manual runs read this file too.
 - The daily timer installed by old versions, which backed up all clusters, is removed by `install.sh -s`.

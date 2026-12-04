@@ -17,7 +17,7 @@ if [ -z "${BASH_VERSION:-}" ] || [ "${BASH_VERSINFO[0]}" -lt 4 ]; then
     return 1 2>/dev/null || exit 1
 fi
 
-OCS_VERSION="0.5.0"
+OCS_VERSION="0.5.1"
 _OCS_WARNED=${_OCS_WARNED:-}
 _OCS_SELF=$(readlink -f -- "${BASH_SOURCE[0]}" 2>/dev/null || printf '%s' "${BASH_SOURCE[0]}")
 _ocs_mtime() { stat -c %Y -- "$1" 2>/dev/null || stat -f %m -- "$1" 2>/dev/null; }
@@ -1976,12 +1976,29 @@ _ocs_backup_due() { # index
     [[ $REPLY < "$day-${bt/:/}00" ]]
 }
 
-_ocs_backup_etcd_one() { # index
-    local i=$1 name=${_OCS_N[$1]} d=${_OCS_R[$1]} src tmpkc key base ts dest m ip rdir rc=0 n
+# Credentials of this shell for a cluster (--with-current-user): the active KUBECONFIG of the
+# selected cluster, else this terminal session's `ocs login`.
+_ocs_backup_user_kc() { # index -> REPLY kubeconfig
+    local name=${_OCS_N[$1]}
+    if [[ $name == "${OCS_CLUSTER:-}" && -r ${KUBECONFIG:-} && $KUBECONFIG != /dev/null ]]; then
+        REPLY=$KUBECONFIG
+        return 0
+    fi
+    _ocs_creds_kc "$name"
+    [[ -r $REPLY ]]
+}
+
+_ocs_backup_etcd_one() { # index [user]   user: credentials of this shell instead of the installer kubeconfig
+    local i=$1 user=${2:-} name=${_OCS_N[$1]} d=${_OCS_R[$1]} src tmpkc key base ts dest m ip rdir rc=0 n who=''
     [[ -n $d ]] || { _ocs_warn "$name: no cluster folder ($OCS_ROOT/$name), skipped"; return 2; }
-    # always the cluster's own installer kubeconfig, never a personal login
-    src=$d/auth/kubeconfig
-    [[ -r $src ]] || { _ocs_err "$name: $src missing or not readable"; return 1; }
+    if [[ -n $user ]]; then
+        _ocs_backup_user_kc "$i" || { _ocs_err "$name: not logged in in this session (ocs login $name, or ocs $name)"; return 1; }
+        src=$REPLY
+    else
+        # the cluster's own installer kubeconfig (the scheduled backups need no personal login)
+        src=$d/auth/kubeconfig
+        [[ -r $src ]] || { _ocs_err "$name: $src missing or not readable (or use --with-current-user)"; return 1; }
+    fi
     _ocs_keyfile "$d" || { _ocs_err "$name: no ssh key in $d/ssh"; return 1; }
     key=$REPLY
     _ocs_backup_base "$i"; base=$REPLY
@@ -1989,12 +2006,19 @@ _ocs_backup_etcd_one() { # index
 
     tmpkc=$(mktemp) || return 1
     cp -f -- "$src" "$tmpkc"
+    if [[ -n $user ]]; then
+        who=$(KUBECONFIG=$tmpkc _ocs_kctl whoami --request-timeout="${OCS_TIMEOUT}s" 2>/dev/null)
+        [[ -n $who ]] || { rm -f -- "$tmpkc"; _ocs_err "$name: session login not valid any more (ocs login $name)"; return 1; }
+    fi
     for m in node-role.kubernetes.io/master node-role.kubernetes.io/control-plane; do
         KUBECONFIG=$tmpkc _ocs_nodes "$m" && break
     done
     rm -f -- "$tmpkc"
     ip=''
     for n in "${!_NODE_N[@]}"; do [[ ${_NODE_S[n]} == Ready ]] && { ip=${_NODE_IP[n]}; m=${_NODE_N[n]}; break; }; done
+    if [[ -z $ip && -n $who ]]; then
+        _ocs_err "$name: no Ready control-plane node found as $who (API reachable? may $who list nodes, e.g. cluster-reader?)"; return 1
+    fi
     [[ -n $ip ]] || { _ocs_err "$name: no Ready control-plane node found (API reachable? kubeconfig valid?)"; return 1; }
 
     printf -v ts '%(%Y%m%d-%H%M%S)T' -1
@@ -2005,7 +2029,7 @@ _ocs_backup_etcd_one() { # index
     rdir=/home/core/assets/backup/ocs-$ts
     _ocs_ssh_opts "$d" "$key"
     _SSH_OPTS+=(-o BatchMode=yes)
-    _ocs_info "$name: etcd backup on $m ($ip) → $dest"
+    _ocs_info "$name: etcd backup on $m ($ip)${who:+ as $who} → $dest"
     if ! ssh "${_SSH_OPTS[@]}" "core@$ip" sudo /usr/local/bin/cluster-backup.sh "$rdir" >"$base/.last.log" 2>&1; then
         _ocs_err "$name: cluster-backup.sh failed (see $base/.last.log)"; rc=1
     elif ! (umask 007 && ssh "${_SSH_OPTS[@]}" "core@$ip" sudo tar -cz -C "${rdir%/*}" "${rdir##*/}" | tar -xz -C "$base"); then
@@ -2019,7 +2043,7 @@ _ocs_backup_etcd_one() { # index
     fi
     if ((rc)); then
         rm -rf -- "$dest" "${base:?}/${rdir##*/}"
-        _ocs_audit backup "$name" "result=failed"
+        _ocs_audit backup "$name" "result=failed${who:+ as=$who}"
         return 1
     fi
     chgrp -R "$OCS_GROUP" "$dest" 2>/dev/null
@@ -2027,7 +2051,7 @@ _ocs_backup_etcd_one() { # index
     # retention: newest OCS_BACKUP_KEEP timestamped folders
     mapfile -t n < <(cd "$base" && ls -1d [0-9]*-[0-9]* 2>/dev/null | sort -rV | tail -n +$((OCS_BACKUP_KEEP + 1)))
     ((${#n[@]})) && (cd "$base" && rm -rf -- "${n[@]}")
-    _ocs_audit backup "$name" "result=ok dest=$dest"
+    _ocs_audit backup "$name" "result=ok dest=$dest${who:+ as=$who}"
     _ocs_ok "$name: $(du -sh "$dest" 2>/dev/null | cut -f1) in $dest (kept: $(cd "$base" && ls -1d [0-9]*-[0-9]* | wc -l)/$OCS_BACKUP_KEEP)"
 }
 
@@ -2040,13 +2064,17 @@ usage: ocs backup etcd [cluster]                              one cluster (defau
        ocs backup etcd unset-timer                            remove the timer of this bastion
        ocs backup etcd status [-s site]                       schedule, last backup, today's state
   options : --keep N (default $OCS_BACKUP_KEEP)      aliases: ocs etcd backup ... / ocs etcdbackup ...
+            --with-current-user   find the control-plane node with the credentials of this shell
+                                  (active cluster / ocs login of this session) instead of
+                                  <cluster>/auth/kubeconfig; manual runs only, the user must be
+                                  allowed to list nodes. The node ssh key is still used.
   schedule: clusters.conf columns "site" and "backup" (HH:MM); empty backup = no scheduled backup
   uses    : $OCS_ROOT/<cluster>/auth/kubeconfig + ssh/ key    settings: ${OCS_SYSTEM_CONFIG%/*}/backup.env
 EOF
 }
 
 _ocs_backup() { # etcd ...
-    local what=${1:-} q='' all=0 due=0 i rc fails=() ok=0 sel=() pat='' envf='' sitef='' cnt
+    local what=${1:-} q='' all=0 due=0 user='' i rc fails=() ok=0 sel=() pat='' envf='' sitef='' cnt
     [[ $what == etcd ]] || { _ocs_backup_usage >&2; return 2; }
     shift
     _ocs_has_help "$@" && { _ocs_backup_usage; return 0; }
@@ -2072,12 +2100,16 @@ _ocs_backup() { # etcd ...
             -e | --env) envf=${2:-}; shift ;;
             -m | --match) pat=${2:-}; shift ;;
             --keep) OCS_BACKUP_KEEP=${2:-}; shift ;;
+            --with-current-user | --current-user) user=1 ;;
             -*) _ocs_backup_usage >&2; return 2 ;;
             *) q=$1 ;;
         esac
         shift
     done
     [[ $OCS_BACKUP_KEEP =~ ^[0-9]+$ ]] && ((OCS_BACKUP_KEEP > 0)) || { _ocs_err "--keep must be > 0"; return 2; }
+    if [[ -n $user ]] && ((due)); then
+        _ocs_err "--with-current-user is for manual runs; scheduled backups use <cluster>/auth/kubeconfig"; return 2
+    fi
     command -v ssh >/dev/null 2>&1 || { _ocs_err "ssh not found"; return 1; }
     _ocs_load || return 1
 
@@ -2106,7 +2138,7 @@ _ocs_backup() { # etcd ...
 
     # one after the other: never several etcd backups at the same time
     for i in "${sel[@]}"; do
-        _ocs_backup_etcd_one "$i"; rc=$?
+        _ocs_backup_etcd_one "$i" "$user"; rc=$?
         if ((rc == 0)); then
             ((ok++))
             ((due)) && _ocs_backup_tries "${_OCS_N[i]}" reset
@@ -3293,8 +3325,9 @@ ${b}${c}⎈ ocs${z} ${d}v$OCS_VERSION — OpenShift Cluster Supertool${z}
                             oc/openshift-install per version; the cluster's bin/ is put first in PATH
   ${b}ocs ssh${z} [node] [cmd]        ssh core@node with the cluster key (picker if omitted)
   ${b}ocs apply${z} [-y] [path...]    diff + apply manifests/ (or given paths) to the current cluster
-  ${b}ocs backup etcd${z} [name | --all | -s site | -e env | -m regex] [--keep N]
-                            etcd snapshot via a control-plane node (cluster folder kubeconfig + ssh key)
+  ${b}ocs backup etcd${z} [name | --all | -s site | -e env | -m regex] [--keep N] [--with-current-user]
+                            etcd snapshot via a control-plane node (cluster folder kubeconfig, or this
+                            shell's login with --with-current-user; node ssh key)
   ${b}ocs backup etcd set-timer${z} -s site | unset-timer | status
                             scheduled backups of a site on this bastion ("backup" column, HH:MM)
   ${b}ocs fix-perms${z} [name|--all]  group-share a folder ($OCS_GROUP)
@@ -3638,7 +3671,7 @@ _ocs_complete() {
             cd | dir | prepare | migrate | fix-perms | init) mapfile -t COMPREPLY < <(compgen -W "${_OCS_N[*]}" -- "$cur") ;;
             backup) mapfile -t COMPREPLY < <(compgen -W 'etcd' -- "$cur") ;;
             etcd) mapfile -t COMPREPLY < <(compgen -W 'backup' -- "$cur") ;;
-            etcdbackup) mapfile -t COMPREPLY < <(compgen -W "set-timer unset-timer status --all --due -s -e -m ${_OCS_N[*]}" -- "$cur") ;;
+            etcdbackup) mapfile -t COMPREPLY < <(compgen -W "set-timer unset-timer status --all --due --with-current-user --keep -s -e -m ${_OCS_N[*]}" -- "$cur") ;;
             sync) mapfile -t COMPREPLY < <(compgen -W 'setup interval status conflicts --dry-run --force' -- "$cur") ;;
             ssh) _ocs_has_kctl && mapfile -t COMPREPLY < <(compgen -W "$(_ocs_kctl get nodes -o name --request-timeout=2s 2>/dev/null | sed 's#^node/##')" -- "$cur") ;;
             apply) [[ -n ${OCS_CLUSTER:-} && -d $OCS_ROOT/$OCS_CLUSTER/manifests ]] &&
