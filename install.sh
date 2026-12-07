@@ -78,6 +78,71 @@ convert_conf() { # file
         warn "could not convert $1 (old column order is still read)"
 }
 
+# Path of a command; also /usr/local/bin, which sudo's secure_path (RHEL) leaves out -> REPLY
+find_bin() { # name
+    REPLY=$(command -v "$1" 2>/dev/null) && return 0
+    [[ -x /usr/local/bin/$1 ]] && { REPLY=/usr/local/bin/$1; return 0; }
+    REPLY=''
+    return 1
+}
+
+# OpenShift / Kubernetes clients: ocs prefers oc and falls back to kubectl where it can.
+check_clients() {
+    local oc='' kc='' v cl=()
+    find_bin oc && oc=$REPLY
+    find_bin kubectl && kc=$REPLY
+    # per-cluster clients from `ocs tools` (put first in PATH after `ocs <cluster>`)
+    for v in "$ROOT_DIR"/tools/*/oc; do [[ -x $v ]] && cl+=("$(basename "$(dirname "$v")")"); done
+    if [[ -n $oc ]]; then
+        # a broken / foreign binary must not stop the installer (set -e, pipefail)
+        v=$({ "$oc" version --client 2>/dev/null || true; } | sed -n 's/^Client Version: *//p' | head -1)
+        ok "oc ${v:-?} ($oc)"
+    fi
+    if [[ -n $kc ]]; then
+        # a broken / foreign binary must not stop the installer (set -e, pipefail)
+        v=$({ "$kc" version --client 2>/dev/null || true; } | sed -n 's/^Client Version: *//p' | head -1)
+        ok "kubectl ${v:-?} ($kc)"
+    fi
+    ((${#cl[@]})) && ok "per-cluster clients in $ROOT_DIR/tools: ${cl[*]}"
+    if [[ -z $oc && -z $kc ]]; then
+        if ((${#cl[@]})); then
+            warn "no oc / kubectl in PATH: only clusters linked to $ROOT_DIR/tools (ocs tools <x.y.z> --use <cluster>) work after switching; etcd backups and ocs status need oc in PATH"
+        else
+            warn "neither oc nor kubectl found: no cluster access (install the OpenShift client, or: ocs tools <x.y.z> --use <cluster>)"
+        fi
+    elif [[ -z $oc ]]; then
+        warn "oc not found, kubectl is used for nodes / namespaces / apply; ocs login / logout, kubeadmin login of etcd backups, user + version in ocs status and ocs tools --baremetal need oc"
+    fi
+}
+
+# Tools ocs relies on: one summary, never fatal (an update must not be blocked by a missing tool).
+check_tools() {
+    local t miss=() lines=()
+    for t in awk sed grep find xargs stat mktemp tar base64 cut sort; do
+        command -v "$t" >/dev/null 2>&1 || miss+=("$t")
+    done
+    ((${#miss[@]})) && warn "missing basic tools: ${miss[*]} (ocs will not work correctly; dnf install coreutils findutils gawk sed grep tar)"
+    feat() { find_bin "$1" || lines+=("$(printf '%-10s %s' "$1" "$2")"); }
+    feat curl "ocs status, OAuth address discovery, ocs tools downloads"
+    feat ssh "ocs ssh, etcd backups, ocs sync"
+    feat flock "etcd backups run without the per-cluster lock"
+    feat logger "no syslog copies of the audit / history logs"
+    if [[ $MODE == system ]]; then
+        feat rsync "ocs sync between bastions (dnf install rsync)"
+        feat git "$ROOT_DIR is not versioned (dnf install git, then re-run)"
+        feat getfacl "ocs sync does not detect ACL-only changes (dnf install acl)"
+        feat sha256sum "ocs sync cannot compare contents of same-size changes"
+    fi
+    feat fzf "fuzzy picker with live preview (the built-in menu is used instead)"
+    unset -f feat
+    if ((${#lines[@]})); then
+        warn "optional tools missing (what does not work without them):"
+        printf '    %s\n' "${lines[@]}" >&2
+    else
+        ok "tools: all present"
+    fi
+}
+
 # Bash used for interactive shells must be >= 4.
 # shellcheck disable=SC2016
 check_bash() {
@@ -121,6 +186,8 @@ fi
 
 # --------------------------------------------------------------- install ---
 check_bash
+check_tools
+check_clients
 bash -n "$SRC_DIR/ocs.sh" || die "syntax error in $SRC_DIR/ocs.sh"
 new_ver=$(sed -n 's/^OCS_VERSION="\(.*\)"/\1/p' "$SRC_DIR/ocs.sh")
 old_ver=''
@@ -180,8 +247,6 @@ if [[ $MODE == system ]]; then
     elif [[ -n $me ]]; then
         JOIN_HINT="  $me: activate the group in open shells with ${B}newgrp $GROUP${Z} (or ocs join), or log in again"
     fi
-    command -v git >/dev/null 2>&1 || warn "git not installed: $ROOT_DIR is not versioned (dnf install git, then re-run)"
-    command -v rsync >/dev/null 2>&1 || warn "rsync not installed: needed for 'ocs sync' between bastions (dnf install rsync)"
 
     # daily etcd backup timer
     if [[ ! -e /etc/ocs/backup.env ]]; then
@@ -270,5 +335,4 @@ ${B}ocs v$new_ver installed ($MODE)${Z}
   Shells still running an older version need one reload:
       ${B}source $LIB${Z}      ${D}(or open a new shell / exec bash -l)${Z}
 EOF
-[[ -n ${JOIN_HINT:-} ]] && printf '%s\n' "$JOIN_HINT"
-command -v fzf >/dev/null 2>&1 || printf '  %sTip: install fzf for a fuzzy picker with live preview.%s\n' "$D" "$Z"
+if [[ -n ${JOIN_HINT:-} ]]; then printf '%s\n' "$JOIN_HINT"; fi

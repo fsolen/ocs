@@ -17,7 +17,7 @@ if [ -z "${BASH_VERSION:-}" ] || [ "${BASH_VERSINFO[0]}" -lt 4 ]; then
     return 1 2>/dev/null || exit 1
 fi
 
-OCS_VERSION="0.5.3"
+OCS_VERSION="0.6.0"
 _OCS_WARNED=${_OCS_WARNED:-}
 _OCS_SELF=$(readlink -f -- "${BASH_SOURCE[0]}" 2>/dev/null || printf '%s' "${BASH_SOURCE[0]}")
 _ocs_mtime() { stat -c %Y -- "$1" 2>/dev/null || stat -f %m -- "$1" 2>/dev/null; }
@@ -3936,7 +3936,7 @@ _ocs_history() { # [-n N] [-c cluster] [-g text] [-v] [--raw]
 # └─ $            (non-UTF-8 locale:  "> $" without the frame)
 
 _ocs_prompt_hook() {
-    local rc=$? n cmd now dur cl HISTTIMEFORMAT=
+    local rc=$? n cmd now dur start cl HISTTIMEFORMAT=
     # history: the command that just finished (the history number moved)
     if [[ $OCS_HISTORY == 1 ]]; then
         n=$HISTCMD
@@ -3948,12 +3948,18 @@ _ocs_prompt_hook() {
             cmd=$(history 1)
             [[ $cmd =~ ^[[:space:]]*[0-9]+\*?[[:space:]]+ ]] && cmd=${cmd#"${BASH_REMATCH[0]}"}
             if [[ -n $cmd && ( -n ${_OCS_H_CL:-} || $cmd == ocs || $cmd == "ocs "* ) ]]; then
+                # _OCS_T0 = start of the command (set by PS0); without it the duration is unknown ("-")
+                # and the start time is taken as now
                 printf -v now '%(%s)T' -1
-                dur=-
-                [[ -n ${_OCS_T0:-} ]] && dur=$((SECONDS - _OCS_T0))
+                if [[ -n ${_OCS_T0:-} ]]; then
+                    dur=$((SECONDS - _OCS_T0))
+                    start=$((now - dur))
+                else
+                    dur=- start=$now
+                fi
                 cl=${_OCS_H_CL:--}
                 [[ ${OCS_CLUSTER:-} != "${_OCS_H_CL:-}" ]] && cl+="→${OCS_CLUSTER:--}"
-                _ocs_hist_write "$((now - ${dur/-/0}))" "$dur" "$rc" "$cl" "${_OCS_H_NS:--}" "${_OCS_H_WHO:--}" "$cmd"
+                _ocs_hist_write "$start" "$dur" "$rc" "$cl" "${_OCS_H_NS:--}" "${_OCS_H_WHO:--}" "$cmd"
             fi
         fi
         _OCS_T0=''
