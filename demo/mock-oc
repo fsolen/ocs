@@ -31,6 +31,10 @@ need() {
     [[ -r $kc && -n $server ]] || die "Missing or incomplete configuration info.  Please point to an existing, complete config file."
     reach "$server" || die "dial tcp: connect: connection refused - is the API server at $server reachable?"
     [[ -n $user ]] || die "You must be logged in to the server (Unauthorized)"
+    # like oc: a certificate-authority file referenced by the kubeconfig must exist
+    local caf
+    caf=$(sed -n 's/^ *certificate-authority: *//p' "$kc" | head -1)
+    [[ -z $caf || -r $caf ]] || die "unable to read certificate-authority $caf for $cluster due to open $caf: no such file or directory"
     # demo of a custom API certificate the kubeconfig CA does not cover
     if grep -q '^ *certificate-authority-data: mismatch' "$kc" && ! grep -q '^ *insecure-skip-tls-verify: true' "$kc"; then
         die "Get \"$server/api/v1/nodes\": tls: failed to verify certificate: x509: certificate signed by unknown authority"
@@ -224,6 +228,8 @@ Verify you have provided the correct credentials."
         fi
         mkdir -p "$(dirname "$kc")"
         printf '# mock kubeconfig\nserver: %s\nuser: %s\nnamespace: default\n' "$srv" "$u" >"$kc"
+        # like oc: --certificate-authority is stored as a path, not embedded
+        [[ -n $ca ]] && printf 'certificate-authority: %s\n' "$ca" >>"$kc"
         echo "Login successful."
         echo
         echo "You have access to $(cluster=${srv#*://api.}; cluster=${cluster%%.*}; projects | wc -l) projects, the list has been suppressed. You can list all projects with 'oc projects'"

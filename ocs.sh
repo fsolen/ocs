@@ -17,7 +17,7 @@ if [ -z "${BASH_VERSION:-}" ] || [ "${BASH_VERSINFO[0]}" -lt 4 ]; then
     return 1 2>/dev/null || exit 1
 fi
 
-OCS_VERSION="0.6.0"
+OCS_VERSION="0.6.1"
 _OCS_WARNED=${_OCS_WARNED:-}
 _OCS_SELF=$(readlink -f -- "${BASH_SOURCE[0]}" 2>/dev/null || printf '%s' "${BASH_SOURCE[0]}")
 _ocs_mtime() { stat -c %Y -- "$1" 2>/dev/null || stat -f %m -- "$1" 2>/dev/null; }
@@ -2087,10 +2087,20 @@ _ocs_backup_kubeadmin_login() { # index password-file kubeconfig-out
         rc=$?
     fi
     pw=''
+    # oc login stores only the path of --certificate-authority: embed the CA itself, the file is removed now
+    if ((rc == 0)) && [[ -n $caf && -s $out ]]; then
+        awk -v f="$caf" -v ca="$ca" '
+            { line = $0; sub(/^[ \t]+/, "", line) }
+            line == "certificate-authority: " f { sub(/certificate-authority: .*/, "certificate-authority-data: " ca) }
+            { print }' "$out" >"$out.ca" && cat -- "$out.ca" >"$out"
+        rm -f -- "$out.ca"
+    fi
     [[ -n $caf ]] && rm -f -- "$caf"
     if ((rc)) || [[ ! -s $out ]]; then
         _OCS_KA_ERR=$(printf '%s\n' "$msg" | grep -iE 'error|fail|unauthor|denied|refused|timeout|x509' | tail -1)
         _OCS_KA_ERR=${_OCS_KA_ERR:-$(_ocs_last_line "$msg")}
+        # the password prompt of oc has no newline and ends up in front of the message
+        _OCS_KA_ERR=${_OCS_KA_ERR#Password: }
         return 1
     fi
 }
