@@ -34,6 +34,7 @@ need() {
     # like oc: a certificate-authority file referenced by the kubeconfig must exist
     local caf
     caf=$(sed -n 's/^ *certificate-authority: *//p' "$kc" | head -1)
+    [[ -n $caf && $caf != /* ]] && caf=${kc%/*}/$caf
     [[ -z $caf || -r $caf ]] || die "unable to read certificate-authority $caf for $cluster due to open $caf: no such file or directory"
     # demo of a custom API certificate the kubeconfig CA does not cover
     if grep -q '^ *certificate-authority-data: mismatch' "$kc" && ! grep -q '^ *insecure-skip-tls-verify: true' "$kc"; then
@@ -108,7 +109,22 @@ case "${1:-} ${2:-}" in
         [[ ${2:-} == --show-server ]] && echo "$server" || echo "$user"
         ;;
     "config view")
-        if [[ "$*" == *namespace* ]]; then printf '%s' "$ns"; else cat "$kc"; fi
+        if [[ "$*" == *namespace* ]]; then
+            printf '%s' "$ns"
+        elif [[ "$*" == *--flatten* ]]; then
+            # like oc: certificate-authority (path, relative to the kubeconfig) -> certificate-authority-data
+            while IFS= read -r line; do
+                if [[ $line =~ ^([[:space:]]*)certificate-authority:[[:space:]]*(.+)$ ]]; then
+                    f=${BASH_REMATCH[2]}; [[ $f == /* ]] || f=${kc%/*}/$f
+                    [[ -r $f ]] || die "open $f: no such file or directory"
+                    printf '%scertificate-authority-data: %s\n' "${BASH_REMATCH[1]}" "$(base64 -w0 <"$f")"
+                else
+                    printf '%s\n' "$line"
+                fi
+            done <"$kc"
+        else
+            cat "$kc"
+        fi
         ;;
     "config set-context")
         n=''
@@ -229,7 +245,10 @@ Verify you have provided the correct credentials."
         mkdir -p "$(dirname "$kc")"
         printf '# mock kubeconfig\nserver: %s\nuser: %s\nnamespace: default\n' "$srv" "$u" >"$kc"
         # like oc: --certificate-authority is stored as a path, not embedded
-        [[ -n $ca ]] && printf 'certificate-authority: %s\n' "$ca" >>"$kc"
+        if [[ -n $ca ]]; then
+            [[ ${ca%/*} == "${kc%/*}" ]] && ca=${ca##*/}
+            printf 'certificate-authority: %s\n' "$ca" >>"$kc"
+        fi
         echo "Login successful."
         echo
         echo "You have access to $(cluster=${srv#*://api.}; cluster=${cluster%%.*}; projects | wc -l) projects, the list has been suppressed. You can list all projects with 'oc projects'"

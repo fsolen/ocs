@@ -2065,7 +2065,8 @@ _ocs_backup_kubeadmin_login() { # index password-file kubeconfig-out
     pw=${pw%$'\r'}
     if [[ -r $d/auth/kubeconfig ]]; then
         ca=$(sed -n 's/^[[:space:]]*certificate-authority-data:[[:space:]]*//p' "$d/auth/kubeconfig" | head -1)
-        if [[ -n $ca ]] && caf=$(mktemp); then
+        # next to the kubeconfig: removed together with it (<kubeconfig>.ca) by the caller
+        if [[ -n $ca ]] && caf=$out.ca && (umask 077 && : >"$caf"); then
             if printf '%s' "$ca" | base64 -d >"$caf" 2>/dev/null; then
                 args+=(--certificate-authority="$caf")
             else
@@ -2087,15 +2088,14 @@ _ocs_backup_kubeadmin_login() { # index password-file kubeconfig-out
         rc=$?
     fi
     pw=''
-    # oc login stores only the path of --certificate-authority: embed the CA itself, the file is removed now
+    # oc login stores only a path to --certificate-authority (relative when next to the kubeconfig):
+    # embed it with --flatten. Should that fail, <kubeconfig>.ca stays until the caller removes both.
     if ((rc == 0)) && [[ -n $caf && -s $out ]]; then
-        awk -v f="$caf" -v ca="$ca" '
-            { line = $0; sub(/^[ \t]+/, "", line) }
-            line == "certificate-authority: " f { sub(/certificate-authority: .*/, "certificate-authority-data: " ca) }
-            { print }' "$out" >"$out.ca" && cat -- "$out.ca" >"$out"
-        rm -f -- "$out.ca"
+        if KUBECONFIG=$out oc config view --raw --flatten >"$out.flat" 2>/dev/null && [[ -s $out.flat ]]; then
+            cat -- "$out.flat" >"$out"
+        fi
+        rm -f -- "$out.flat"
     fi
-    [[ -n $caf ]] && rm -f -- "$caf"
     if ((rc)) || [[ ! -s $out ]]; then
         _OCS_KA_ERR=$(printf '%s\n' "$msg" | grep -iE 'error|fail|unauthor|denied|refused|timeout|x509' | tail -1)
         _OCS_KA_ERR=${_OCS_KA_ERR:-$(_ocs_last_line "$msg")}
@@ -2152,7 +2152,7 @@ _ocs_backup_etcd_run() { # index [user]   user: credentials of this shell instea
         else
             src=$d/auth/kubeconfig
             if [[ ! -r $src ]]; then
-                rm -f -- "$tmpkc"
+                rm -f -- "$tmpkc" "$tmpkc.ca"
                 _ocs_err "$name: kubeadmin login failed ($_OCS_KA_ERR) and $src is not readable"
                 _ocs_audit backup "$name" "result=failed as=kubeadmin"
                 return 1
@@ -2169,11 +2169,11 @@ _ocs_backup_etcd_run() { # index [user]   user: credentials of this shell instea
     fi
     if [[ -n $user ]]; then
         who=$(KUBECONFIG=$tmpkc _ocs_kctl whoami --request-timeout="${OCS_TIMEOUT}s" 2>/dev/null)
-        [[ -n $who ]] || { rm -f -- "$tmpkc"; _ocs_err "$name: session login not valid any more (ocs login $name)"; return 1; }
+        [[ -n $who ]] || { rm -f -- "$tmpkc" "$tmpkc.ca"; _ocs_err "$name: session login not valid any more (ocs login $name)"; return 1; }
     fi
     # the kubeadmin token is only needed for the lookup: revoke it
     [[ $who == kubeadmin && -z $user ]] && KUBECONFIG=$tmpkc oc logout --request-timeout="${OCS_TIMEOUT}s" >/dev/null 2>&1
-    rm -f -- "$tmpkc"
+    rm -f -- "$tmpkc" "$tmpkc.ca"
     ip=''
     for n in "${!_NODE_N[@]}"; do [[ ${_NODE_S[n]} == Ready ]] && { ip=${_NODE_IP[n]}; m=${_NODE_N[n]}; break; }; done
     if [[ -z $ip ]]; then
