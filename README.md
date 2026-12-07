@@ -203,6 +203,10 @@ ocs backup etcd unset-timer
   backup is retried on later ticks (at most `OCS_BACKUP_RETRIES=3` per day).
 - Backups are taken with `/opt/openshift/<cluster>/auth/kubeconfig` and the `ssh/` key. The kubeconfig is only used to
   find a Ready control-plane node; the snapshot itself is taken over ssh with the cluster key.
+- TLS: the node lookup verifies the API certificate with the kubeconfig's CA. Only when that fails with a certificate
+  error (x509, e.g. a custom API certificate) is it retried once without verification, on a temporary copy of the
+  kubeconfig. The run prints a warning (journal of the timer) and the audit log gets `tls=insecure`. Other errors
+  (unauthorized, unreachable API) are shown as returned by `oc`.
 - `--with-current-user` (manual runs only, not with `--due`): the node is looked up with the credentials of this shell
   instead — the active cluster's KUBECONFIG, or this terminal session's `ocs login` for other clusters. Useful when
   `auth/kubeconfig` is missing or expired. The user must be allowed to list nodes (e.g. `cluster-reader`); the user

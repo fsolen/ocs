@@ -17,7 +17,7 @@ if [ -z "${BASH_VERSION:-}" ] || [ "${BASH_VERSINFO[0]}" -lt 4 ]; then
     return 1 2>/dev/null || exit 1
 fi
 
-OCS_VERSION="0.5.1"
+OCS_VERSION="0.5.2"
 _OCS_WARNED=${_OCS_WARNED:-}
 _OCS_SELF=$(readlink -f -- "${BASH_SOURCE[0]}" 2>/dev/null || printf '%s' "${BASH_SOURCE[0]}")
 _ocs_mtime() { stat -c %Y -- "$1" 2>/dev/null || stat -f %m -- "$1" 2>/dev/null; }
@@ -1796,15 +1796,38 @@ _ocs_ssh_opts() { # cluster-folder key -> _SSH_OPTS
         -o UserKnownHostsFile="$1/ssh/known_hosts" -o ConnectTimeout=10)
 }
 
-# nodes of the current cluster -> _NODE_N / _NODE_R (roles) / _NODE_S (status) / _NODE_IP
+# nodes of the current cluster -> _NODE_N / _NODE_R (roles) / _NODE_S (status) / _NODE_IP,
+# _NODE_ERR = error output of oc/kubectl
 _ocs_nodes() { # [label-selector]
-    local n s r a v ip rest
-    _NODE_N=() _NODE_R=() _NODE_S=() _NODE_IP=()
+    local n s r a v ip rest out errf
+    _NODE_N=() _NODE_R=() _NODE_S=() _NODE_IP=() _NODE_ERR=''
+    errf=$(mktemp) || return 1
+    out=$(_ocs_kctl get nodes ${1:+-l "$1"} -o wide --no-headers --request-timeout="${OCS_TIMEOUT}s" 2>"$errf")
+    _NODE_ERR=$(<"$errf")
+    rm -f -- "$errf"
     while read -r n s r a v ip rest; do
         [[ -n $n ]] || continue
         _NODE_N+=("$n") _NODE_S+=("$s") _NODE_R+=("$r") _NODE_IP+=("$ip")
-    done < <(_ocs_kctl get nodes ${1:+-l "$1"} -o wide --no-headers --request-timeout="${OCS_TIMEOUT}s" 2>/dev/null)
+    done <<<"$out"
     ((${#_NODE_N[@]}))
+}
+
+# TLS verification failure in an oc/kubectl error (unknown CA, custom API certificate, ...)
+_ocs_tls_error() { # error-text
+    [[ $1 == *x509:* || $1 == *"certificate signed by unknown authority"* || $1 == *"tls: failed to verify"* ]]
+}
+
+# Turn a kubeconfig (a temporary copy) into one that skips TLS verification:
+# CA entries removed, insecure-skip-tls-verify: true next to every server.
+_ocs_kc_insecure() { # file
+    local tmp
+    tmp=$(mktemp) || return 1
+    awk '
+        /^[ \t]*(certificate-authority|certificate-authority-data|insecure-skip-tls-verify):/ { next }
+        { print }
+        match($0, /^[ \t]*server:/) { printf "%sinsecure-skip-tls-verify: true\n", substr($0, 1, RLENGTH - 7) }
+    ' "$1" >"$tmp" && cat "$tmp" >"$1"
+    rm -f -- "$tmp"
 }
 
 _ocs_ssh() { # [node] [ssh args / command...]
@@ -1976,6 +1999,22 @@ _ocs_backup_due() { # index
     [[ $REPLY < "$day-${bt/:/}00" ]]
 }
 
+_ocs_backup_cp_nodes() { # kubeconfig -> _NODE_* of the control-plane nodes, _NODE_ERR
+    local l
+    for l in node-role.kubernetes.io/master node-role.kubernetes.io/control-plane; do
+        KUBECONFIG=$1 _ocs_nodes "$l" && return 0
+        # the API answered: try the other label; an error (TLS, auth, network) is the same for both
+        [[ -n $_NODE_ERR ]] && return 1
+    done
+    return 1
+}
+
+_ocs_last_line() { # text -> last non-empty line, shortened
+    local l=${1%$'\n'}
+    l=${l##*$'\n'}
+    printf '%s' "${l:0:200}"
+}
+
 # Credentials of this shell for a cluster (--with-current-user): the active KUBECONFIG of the
 # selected cluster, else this terminal session's `ocs login`.
 _ocs_backup_user_kc() { # index -> REPLY kubeconfig
@@ -1989,7 +2028,7 @@ _ocs_backup_user_kc() { # index -> REPLY kubeconfig
 }
 
 _ocs_backup_etcd_one() { # index [user]   user: credentials of this shell instead of the installer kubeconfig
-    local i=$1 user=${2:-} name=${_OCS_N[$1]} d=${_OCS_R[$1]} src tmpkc key base ts dest m ip rdir rc=0 n who=''
+    local i=$1 user=${2:-} name=${_OCS_N[$1]} d=${_OCS_R[$1]} src tmpkc key base ts dest m ip rdir rc=0 n who='' tls=''
     [[ -n $d ]] || { _ocs_warn "$name: no cluster folder ($OCS_ROOT/$name), skipped"; return 2; }
     if [[ -n $user ]]; then
         _ocs_backup_user_kc "$i" || { _ocs_err "$name: not logged in in this session (ocs login $name, or ocs $name)"; return 1; }
@@ -2004,22 +2043,36 @@ _ocs_backup_etcd_one() { # index [user]   user: credentials of this shell instea
     _ocs_backup_base "$i"; base=$REPLY
     mkdir -p "$base" 2>/dev/null && [[ -w $base ]] || { _ocs_err "$name: backup folder not writable: $base"; return 1; }
 
+    # the kubeconfig only finds a Ready control-plane node; the backup itself runs over ssh.
+    # Normal TLS first; only on a certificate verification error once more without it (warned + audited).
     tmpkc=$(mktemp) || return 1
     cp -f -- "$src" "$tmpkc"
+    _ocs_backup_cp_nodes "$tmpkc"
+    if ((!${#_NODE_N[@]})) && _ocs_tls_error "$_NODE_ERR"; then
+        _ocs_warn "$name: TLS verification failed ($(_ocs_last_line "$_NODE_ERR")); retrying without certificate verification"
+        tls=insecure
+        _ocs_kc_insecure "$tmpkc" && _ocs_backup_cp_nodes "$tmpkc"
+    fi
     if [[ -n $user ]]; then
         who=$(KUBECONFIG=$tmpkc _ocs_kctl whoami --request-timeout="${OCS_TIMEOUT}s" 2>/dev/null)
         [[ -n $who ]] || { rm -f -- "$tmpkc"; _ocs_err "$name: session login not valid any more (ocs login $name)"; return 1; }
     fi
-    for m in node-role.kubernetes.io/master node-role.kubernetes.io/control-plane; do
-        KUBECONFIG=$tmpkc _ocs_nodes "$m" && break
-    done
     rm -f -- "$tmpkc"
     ip=''
     for n in "${!_NODE_N[@]}"; do [[ ${_NODE_S[n]} == Ready ]] && { ip=${_NODE_IP[n]}; m=${_NODE_N[n]}; break; }; done
-    if [[ -z $ip && -n $who ]]; then
-        _ocs_err "$name: no Ready control-plane node found as $who (API reachable? may $who list nodes, e.g. cluster-reader?)"; return 1
+    if [[ -z $ip ]]; then
+        if ((${#_NODE_N[@]})); then
+            _ocs_err "$name: no control-plane node is Ready"
+        elif [[ -n $_NODE_ERR ]]; then
+            _ocs_err "$name: cannot list control-plane nodes${who:+ as $who}: $(_ocs_last_line "$_NODE_ERR")"
+        elif [[ -n $who ]]; then
+            _ocs_err "$name: no control-plane node visible to $who (may $who list nodes, e.g. cluster-reader?)"
+        else
+            _ocs_err "$name: no control-plane node found (API reachable? kubeconfig valid?)"
+        fi
+        _ocs_audit backup "$name" "result=failed${tls:+ tls=$tls}${who:+ as=$who}"
+        return 1
     fi
-    [[ -n $ip ]] || { _ocs_err "$name: no Ready control-plane node found (API reachable? kubeconfig valid?)"; return 1; }
 
     printf -v ts '%(%Y%m%d-%H%M%S)T' -1
     # never reuse an existing backup folder (two runs within the same second)
@@ -2029,7 +2082,7 @@ _ocs_backup_etcd_one() { # index [user]   user: credentials of this shell instea
     rdir=/home/core/assets/backup/ocs-$ts
     _ocs_ssh_opts "$d" "$key"
     _SSH_OPTS+=(-o BatchMode=yes)
-    _ocs_info "$name: etcd backup on $m ($ip)${who:+ as $who} → $dest"
+    _ocs_info "$name: etcd backup on $m ($ip)${who:+ as $who}${tls:+ (TLS not verified)} → $dest"
     if ! ssh "${_SSH_OPTS[@]}" "core@$ip" sudo /usr/local/bin/cluster-backup.sh "$rdir" >"$base/.last.log" 2>&1; then
         _ocs_err "$name: cluster-backup.sh failed (see $base/.last.log)"; rc=1
     elif ! (umask 007 && ssh "${_SSH_OPTS[@]}" "core@$ip" sudo tar -cz -C "${rdir%/*}" "${rdir##*/}" | tar -xz -C "$base"); then
@@ -2043,7 +2096,7 @@ _ocs_backup_etcd_one() { # index [user]   user: credentials of this shell instea
     fi
     if ((rc)); then
         rm -rf -- "$dest" "${base:?}/${rdir##*/}"
-        _ocs_audit backup "$name" "result=failed${who:+ as=$who}"
+        _ocs_audit backup "$name" "result=failed${tls:+ tls=$tls}${who:+ as=$who}"
         return 1
     fi
     chgrp -R "$OCS_GROUP" "$dest" 2>/dev/null
@@ -2051,7 +2104,7 @@ _ocs_backup_etcd_one() { # index [user]   user: credentials of this shell instea
     # retention: newest OCS_BACKUP_KEEP timestamped folders
     mapfile -t n < <(cd "$base" && ls -1d [0-9]*-[0-9]* 2>/dev/null | sort -rV | tail -n +$((OCS_BACKUP_KEEP + 1)))
     ((${#n[@]})) && (cd "$base" && rm -rf -- "${n[@]}")
-    _ocs_audit backup "$name" "result=ok dest=$dest${who:+ as=$who}"
+    _ocs_audit backup "$name" "result=ok dest=$dest${tls:+ tls=$tls}${who:+ as=$who}"
     _ocs_ok "$name: $(du -sh "$dest" 2>/dev/null | cut -f1) in $dest (kept: $(cd "$base" && ls -1d [0-9]*-[0-9]* | wc -l)/$OCS_BACKUP_KEEP)"
 }
 
@@ -2070,6 +2123,8 @@ usage: ocs backup etcd [cluster]                              one cluster (defau
                                   allowed to list nodes. The node ssh key is still used.
   schedule: clusters.conf columns "site" and "backup" (HH:MM); empty backup = no scheduled backup
   uses    : $OCS_ROOT/<cluster>/auth/kubeconfig + ssh/ key    settings: ${OCS_SYSTEM_CONFIG%/*}/backup.env
+  TLS     : the node lookup verifies the API certificate; only on a certificate error (x509) it is
+            retried once without verification, with a warning and tls=insecure in the audit log
 EOF
 }
 
