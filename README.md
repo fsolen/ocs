@@ -199,16 +199,25 @@ ocs backup etcd unset-timer
 ```
 
 - On each tick the timer runs `ocs backup etcd --due -s <site>`: clusters whose time has passed and that have no backup since that time
-  are backed up one after another (not simultaneously). A backup missed while the bastion was down is taken when it comes back up; a failed
-  backup is retried on later ticks (at most `OCS_BACKUP_RETRIES=3` per day).
-- Backups are taken with `/opt/openshift/<cluster>/auth/kubeconfig` and the `ssh/` key. The kubeconfig is only used to
-  find a Ready control-plane node; the snapshot itself is taken over ssh with the cluster key.
-- TLS: the node lookup verifies the API certificate with the kubeconfig's CA. Only when that fails with a certificate
-  error (x509, e.g. a custom API certificate) is it retried once without verification, on a temporary copy of the
-  kubeconfig. The run prints a warning (journal of the timer) and the audit log gets `tls=insecure`. Other errors
-  (unauthorized, unreachable API) are shown as returned by `oc`.
+  are backed up one after another (not simultaneously). A backup missed while the bastion was down is taken when it comes back up
+  (also yesterday's, before today's time has come); a failed backup is retried on later ticks (at most `OCS_BACKUP_RETRIES=3` per day).
+- Only a complete backup counts: a folder with a non-empty `snapshot_*.db` and `static_kuberesources_*.tar.gz` (a folder
+  still being copied, e.g. by `ocs sync`, does not). The copy from the node fails when either side of the transfer fails.
+- One backup per cluster at a time: timer and manual runs take a lock (`flock` on `<backup folder>/.ocs-backup.lock`,
+  not synced); a second run for the same cluster is skipped with a warning.
+- The snapshot itself is taken over ssh with the cluster's `ssh/` key. Credentials are only needed to find a Ready
+  control-plane node, in this order:
+  1. `auth/kubeadmin-password` (or `auth/kubeadmin`): `oc login -u kubeadmin` into a temporary kubeconfig (password on
+     stdin, never on the command line or in a log); the token is revoked (`oc logout`) right after the lookup.
+  2. `auth/kubeconfig` when there is no kubeadmin password file, or when the kubeadmin login fails (e.g. the kubeadmin
+     user was removed): a warning is printed and the backup continues with the kubeconfig.
+- TLS: the lookup verifies the API certificate (the kubeadmin login uses the CA in `auth/kubeconfig`). Only when that
+  fails with a certificate error (x509, e.g. a custom API certificate, or no kubeconfig to take the CA from) is it
+  retried once without verification, on temporary files. The run prints a warning (journal of the timer) and the
+  audit log gets `tls=insecure` (and `as=kubeadmin` when kubeadmin was used). Other errors (unauthorized,
+  unreachable API) are shown as returned by `oc`.
 - `--with-current-user` (manual runs only, not with `--due`): the node is looked up with the credentials of this shell
-  instead — the active cluster's KUBECONFIG, or this terminal session's `ocs login` for other clusters. Useful when
+  instead of kubeadmin / `auth/kubeconfig` — the active cluster's KUBECONFIG, or this terminal session's `ocs login` for other clusters. Useful when
   `auth/kubeconfig` is missing or expired. The user must be allowed to list nodes (e.g. `cluster-reader`); the user
   name is shown and written to the audit log (~/.local/state/ocs/audit.log, syslog tag ocs). Clusters without a session login fail with a hint to `ocs login`.
 - `/etc/ocs/backup.env` (not synced): `OCS_BACKUP_ROOT` (e.g. NFS, `<root>/<cluster>/etcd/<date>`),
@@ -243,17 +252,31 @@ On every run (with a lock taken on both sides):
 |---|---|
 | Changed / added / deleted on one side only | Transferred to the other side (including deletions) |
 | Changed differently on both sides (conflict) | **The newer mtime wins**; the loser is moved to `/var/lib/ocs/sync/conflicts/<date>/` |
+| Changed on both sides to the same size and mtime second | Contents are compared (sha256); different contents are a conflict as above |
 | Deleted on one side, changed on the other | The change wins |
 | First run | Merge; the newer wins; nothing is deleted |
 
 - Only changed files are transferred (rsync delta). Permissions, owner, group, ACLs, xattrs, hard links and mtime are preserved
   (`-aHAX`). Files are written under a temporary name and then moved into place, so no partial files are created.
+- Changes are detected by type, size, mtime, mode, owner, group, SELinux label and ACL entries, so a `chmod`, `chown`,
+  `setfacl` or `chcon` alone is synced too. Labels / ACLs are only compared when both bastions can report them
+  (SELinux enabled, `getfacl` installed). Not detected on their own: changes of other xattrs and of hard-link
+  relationships (they are carried along with the next content change of the file).
+- Right before each transfer the destination files are checked again: a file edited on the destination after the
+  scan is not overwritten; it is handled by the next run.
 - Deleted files are moved on the other side to `/var/lib/ocs/sync/trash/<date>/` (14 days).
 - Files written in the last 15 seconds are left for the next run.
 - An interrupted run does not update the shared state (baseline); the next run continues where it left off.
-- Safeguards: clock skew > 5 s (chrony), a missing/unmounted directory, or deletion of more than 25% of the files on one side
-  or of an entire cluster directory → the run is not performed (use `--force` if intentional).
-  If the peer is busy, that run is skipped.
+- Safeguards → the run is not performed (use `--force` if intentional):
+  - clock skew > 5 s (chrony);
+  - a missing directory, or a tree (`/opt/openshift`, `/etc/ocs`) that had files but is empty on one side
+    (e.g. an unmounted file system);
+  - deletion of more than 25% of a tree on one side (more than 20 paths), or of an entire cluster directory;
+  - moving replaced / deleted files aside (`conflicts/`, `trash/`) fails, e.g. a full disk: nothing is transferred.
+- Both sides are locked during a run. A lock of a running process is never taken over; a lock of the other bastion is a
+  lease renewed every 5 minutes and is considered stale after 30 minutes without renewal. If the peer is busy, that
+  run is skipped.
+- Sync protocol 3 (ocs ≥ 0.5.3): update both bastions together; a bastion with another protocol is refused.
 - The sync key is restricted on the peer with `command="ocs sync-agent"`: only scanning, locking and rsync are possible.
   In sshd, `PermitRootLogin prohibit-password` (or `forced-commands-only`) for root is sufficient.
   If ssh as root is not possible, setup prints the line to add to `/root/.ssh/authorized_keys` on the peer.
@@ -288,7 +311,7 @@ Set before `ocs.sh` is sourced (e.g. in `~/.bashrc`):
 | `OCS_LOGIN_ARGS` | | Extra arguments for `oc login` |
 | `OCS_OWNER` | | Identifies the real person on shared users (see below) |
 | `OCS_HISTORY` | `1` | Write `ocs` commands and all commands run while a cluster is selected to `~/.local/state/ocs/history.log` (time, cluster, namespace, OCP user, result, duration, person, Linux account, session) |
-| `OCS_HISTORY_SYSLOG` | `1` | Also send history lines to syslog (`logger -t ocs-history`) |
+| `OCS_HISTORY_SYSLOG` | `1` | Also send history lines to syslog (`logger -t ocs-history`). Credentials in commands (`--token`, `--password`, `-p` of login commands, Bearer / `sha256~` tokens, `*PASSWORD*=` / `*TOKEN*=` / `*SECRET*=` values) are masked as `***` in history, syslog and audit |
 | `OCS_HISTORY_MAX_MB` | `20` | Above this size `history.log` → `history.log.1` |
 | `OCS_ROOT` | `/opt/openshift` | Root of the cluster directories |
 | `OCS_GROUP` | `ocp-admins` | Group sharing the directories |

@@ -35,7 +35,8 @@ addgroup fatih ocp-admins
 
 mk_kc() { # file server user
     mkdir -p "$(dirname "$1")"
-    printf '# mock kubeconfig\nserver: %s\nuser: %s\nnamespace: default\n' "$2" "$3" >"$1"
+    printf '# mock kubeconfig\nserver: %s\nuser: %s\nnamespace: default\ncertificate-authority-data: %s\n' \
+        "$2" "$3" "$(printf demo-ca | base64)" >"$1"
 }
 for c in prod-ist prod-ank stage-01 test-01 hub; do
     mk_kc "/home/kni/clusters/$c/auth/kubeconfig" "http://api.$c.demo:6443" system:admin

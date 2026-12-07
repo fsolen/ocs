@@ -17,7 +17,7 @@ if [ -z "${BASH_VERSION:-}" ] || [ "${BASH_VERSINFO[0]}" -lt 4 ]; then
     return 1 2>/dev/null || exit 1
 fi
 
-OCS_VERSION="0.5.2"
+OCS_VERSION="0.5.3"
 _OCS_WARNED=${_OCS_WARNED:-}
 _OCS_SELF=$(readlink -f -- "${BASH_SOURCE[0]}" 2>/dev/null || printf '%s' "${BASH_SOURCE[0]}")
 _ocs_mtime() { stat -c %Y -- "$1" 2>/dev/null || stat -f %m -- "$1" 2>/dev/null; }
@@ -1965,10 +1965,24 @@ _ocs_backup_base() { # index -> REPLY (folder holding the <timestamp> backup fol
     if [[ -n ${OCS_BACKUP_ROOT:-} ]]; then REPLY=$OCS_BACKUP_ROOT/${_OCS_N[$1]}/etcd; else REPLY=${_OCS_R[$1]}/backup/etcd; fi
 }
 
-_ocs_backup_last() { # index -> REPLY newest backup folder name (YYYYMMDD-HHMMSS[-n]) or ''
-    local b
+# a backup folder is complete with a non-empty etcd snapshot and static resources archive
+# (a folder still being copied, e.g. by ocs sync from the other bastion, does not count)
+_ocs_backup_complete() { # folder
+    local f ok=0
+    for f in "$1"/snapshot_*.db; do [[ -f $f && -s $f ]] && { ok=1; break; }; done
+    ((ok)) || return 1
+    for f in "$1"/static_kuberesources_*.tar.gz; do [[ -f $f && -s $f ]] && return 0; done
+    return 1
+}
+
+_ocs_backup_last() { # index -> REPLY newest complete backup folder name (YYYYMMDD-HHMMSS[-n]) or ''
+    local b n
     _ocs_backup_base "$1"; b=$REPLY
-    REPLY=$(cd "$b" 2>/dev/null && ls -1d [0-9]*-[0-9]* 2>/dev/null | sort -V | tail -1)
+    REPLY=''
+    while IFS= read -r n; do
+        [[ -n $n ]] && _ocs_backup_complete "$b/$n" && { REPLY=$n; return 0; }
+    done < <(cd "$b" 2>/dev/null && ls -1d [0-9]*-[0-9]* 2>/dev/null | sort -rV)
+    return 0
 }
 
 _ocs_backup_tries() { # name [inc|reset] -> REPLY attempts today
@@ -1988,13 +2002,15 @@ _ocs_backup_tries() { # name [inc|reset] -> REPLY attempts today
     REPLY=$cnt
 }
 
-# scheduled time passed today and no backup since then -> 0
+# no complete backup since the most recent scheduled time (today's once it has passed, else
+# yesterday's: a backup missed while the bastion was down is caught up right away) -> 0
 _ocs_backup_due() { # index
-    local bt=${_OCS_B[$1]} day hm
+    local bt=${_OCS_B[$1]} day hm now
     [[ -n $bt && -n ${_OCS_R[$1]} ]] || return 1
-    printf -v day '%(%Y%m%d)T' -1
-    printf -v hm '%(%H%M)T' -1
-    ((10#$hm >= 10#${bt/:/})) || return 1
+    printf -v now '%(%s)T' -1
+    printf -v day '%(%Y%m%d)T' "$now"
+    printf -v hm '%(%H%M)T' "$now"
+    ((10#$hm >= 10#${bt/:/})) || printf -v day '%(%Y%m%d)T' $((now - 86400))
     _ocs_backup_last "$1"
     [[ $REPLY < "$day-${bt/:/}00" ]]
 }
@@ -2027,26 +2043,114 @@ _ocs_backup_user_kc() { # index -> REPLY kubeconfig
     [[ -r $REPLY ]]
 }
 
-_ocs_backup_etcd_one() { # index [user]   user: credentials of this shell instead of the installer kubeconfig
-    local i=$1 user=${2:-} name=${_OCS_N[$1]} d=${_OCS_R[$1]} src tmpkc key base ts dest m ip rdir rc=0 n who='' tls=''
+# kubeadmin password file of a cluster folder -> REPLY ('' if none)
+_ocs_kubeadmin_file() { # cluster-folder
+    local f
+    REPLY=''
+    for f in "$1/auth/kubeadmin-password" "$1/auth/kubeadmin"; do
+        [[ -r $f && -s $f ]] && { REPLY=$f; return 0; }
+    done
+    return 1
+}
+
+# oc login as kubeadmin into an empty kubeconfig. The API CA is taken from auth/kubeconfig when it has
+# one; only on a certificate error the login is repeated without TLS verification (_OCS_KA_TLS=insecure).
+# -> _OCS_KA_ERR last error line on failure
+_ocs_backup_kubeadmin_login() { # index password-file kubeconfig-out
+    local i=$1 pwf=$2 out=$3 d=${_OCS_R[$1]} api=${_OCS_A[$1]} pw ca='' caf='' msg rc
+    local -a args=(--server="$api" -u kubeadmin)
+    _OCS_KA_ERR='' _OCS_KA_TLS=''
+    command -v oc >/dev/null 2>&1 || { _OCS_KA_ERR='oc not found'; return 1; }
+    IFS= read -r pw <"$pwf" || [[ -n $pw ]] || { _OCS_KA_ERR="$pwf is empty"; return 1; }
+    pw=${pw%$'\r'}
+    if [[ -r $d/auth/kubeconfig ]]; then
+        ca=$(sed -n 's/^[[:space:]]*certificate-authority-data:[[:space:]]*//p' "$d/auth/kubeconfig" | head -1)
+        if [[ -n $ca ]] && caf=$(mktemp); then
+            if printf '%s' "$ca" | base64 -d >"$caf" 2>/dev/null; then
+                args+=(--certificate-authority="$caf")
+            else
+                rm -f -- "$caf"; caf=''
+            fi
+        fi
+    fi
+    # password on stdin (printf is a builtin: never visible in ps); stdin is no terminal, so oc does not prompt
+    # shellcheck disable=SC2086
+    msg=$( (umask 077 && printf '%s\n' "$pw" | KUBECONFIG=$out oc login "${args[@]}" --request-timeout="${OCS_TIMEOUT}s" $OCS_LOGIN_ARGS) 2>&1)
+    rc=$?
+    if ((rc)) && _ocs_tls_error "$msg"; then
+        _ocs_warn "${_OCS_N[i]}: TLS verification failed for kubeadmin login ($(_ocs_last_line "$msg")); retrying without certificate verification"
+        _OCS_KA_TLS=insecure
+        args=(--server="$api" -u kubeadmin --insecure-skip-tls-verify=true)
+        : >"$out"
+        # shellcheck disable=SC2086
+        msg=$( (umask 077 && printf '%s\n' "$pw" | KUBECONFIG=$out oc login "${args[@]}" --request-timeout="${OCS_TIMEOUT}s" $OCS_LOGIN_ARGS) 2>&1)
+        rc=$?
+    fi
+    pw=''
+    [[ -n $caf ]] && rm -f -- "$caf"
+    if ((rc)) || [[ ! -s $out ]]; then
+        _OCS_KA_ERR=$(printf '%s\n' "$msg" | grep -iE 'error|fail|unauthor|denied|refused|timeout|x509' | tail -1)
+        _OCS_KA_ERR=${_OCS_KA_ERR:-$(_ocs_last_line "$msg")}
+        return 1
+    fi
+}
+
+# One backup per cluster at a time (timer and manual runs, any user): flock on <backup folder>/.ocs-backup.lock
+_ocs_backup_etcd_one() { # index [user]
+    local base fd rc
+    _ocs_backup_base "$1"; base=$REPLY
+    if [[ -z ${_OCS_R[$1]} ]] || ! command -v flock >/dev/null 2>&1 || ! mkdir -p "$base" 2>/dev/null; then
+        _ocs_backup_etcd_run "$@"
+        return
+    fi
+    exec {fd}>>"$base/.ocs-backup.lock" || { _ocs_backup_etcd_run "$@"; return; }
+    if ! flock -n "$fd"; then
+        exec {fd}>&-
+        _ocs_warn "${_OCS_N[$1]}: another etcd backup of this cluster is running, skipped"
+        return 2
+    fi
+    _ocs_backup_etcd_run "$@"; rc=$?
+    exec {fd}>&-
+    return $rc
+}
+
+_ocs_backup_etcd_run() { # index [user]   user: credentials of this shell instead of the cluster folder's
+    local i=$1 user=${2:-} name=${_OCS_N[$1]} d=${_OCS_R[$1]} src='' tmpkc key base ts dest m ip rdir rc=0 n who='' tls='' ka=''
     [[ -n $d ]] || { _ocs_warn "$name: no cluster folder ($OCS_ROOT/$name), skipped"; return 2; }
     if [[ -n $user ]]; then
         _ocs_backup_user_kc "$i" || { _ocs_err "$name: not logged in in this session (ocs login $name, or ocs $name)"; return 1; }
         src=$REPLY
+    elif _ocs_kubeadmin_file "$d"; then
+        # 1st choice: kubeadmin with auth/kubeadmin-password (the scheduled backups need no personal login)
+        ka=$REPLY
     else
-        # the cluster's own installer kubeconfig (the scheduled backups need no personal login)
+        # 2nd choice: the cluster's installer kubeconfig
         src=$d/auth/kubeconfig
-        [[ -r $src ]] || { _ocs_err "$name: $src missing or not readable (or use --with-current-user)"; return 1; }
+        [[ -r $src ]] || { _ocs_err "$name: neither auth/kubeadmin-password nor auth/kubeconfig readable in $d (or use --with-current-user)"; return 1; }
     fi
     _ocs_keyfile "$d" || { _ocs_err "$name: no ssh key in $d/ssh"; return 1; }
     key=$REPLY
     _ocs_backup_base "$i"; base=$REPLY
     mkdir -p "$base" 2>/dev/null && [[ -w $base ]] || { _ocs_err "$name: backup folder not writable: $base"; return 1; }
 
-    # the kubeconfig only finds a Ready control-plane node; the backup itself runs over ssh.
+    # the credentials only find a Ready control-plane node; the backup itself runs over ssh.
     # Normal TLS first; only on a certificate verification error once more without it (warned + audited).
     tmpkc=$(mktemp) || return 1
-    cp -f -- "$src" "$tmpkc"
+    if [[ -n $ka ]]; then
+        if _ocs_backup_kubeadmin_login "$i" "$ka" "$tmpkc"; then
+            who=kubeadmin tls=$_OCS_KA_TLS
+        else
+            src=$d/auth/kubeconfig
+            if [[ ! -r $src ]]; then
+                rm -f -- "$tmpkc"
+                _ocs_err "$name: kubeadmin login failed ($_OCS_KA_ERR) and $src is not readable"
+                _ocs_audit backup "$name" "result=failed as=kubeadmin"
+                return 1
+            fi
+            _ocs_warn "$name: kubeadmin login failed ($_OCS_KA_ERR); using auth/kubeconfig"
+        fi
+    fi
+    [[ -n $src ]] && cp -f -- "$src" "$tmpkc"
     _ocs_backup_cp_nodes "$tmpkc"
     if ((!${#_NODE_N[@]})) && _ocs_tls_error "$_NODE_ERR"; then
         _ocs_warn "$name: TLS verification failed ($(_ocs_last_line "$_NODE_ERR")); retrying without certificate verification"
@@ -2057,6 +2161,8 @@ _ocs_backup_etcd_one() { # index [user]   user: credentials of this shell instea
         who=$(KUBECONFIG=$tmpkc _ocs_kctl whoami --request-timeout="${OCS_TIMEOUT}s" 2>/dev/null)
         [[ -n $who ]] || { rm -f -- "$tmpkc"; _ocs_err "$name: session login not valid any more (ocs login $name)"; return 1; }
     fi
+    # the kubeadmin token is only needed for the lookup: revoke it
+    [[ $who == kubeadmin && -z $user ]] && KUBECONFIG=$tmpkc oc logout --request-timeout="${OCS_TIMEOUT}s" >/dev/null 2>&1
     rm -f -- "$tmpkc"
     ip=''
     for n in "${!_NODE_N[@]}"; do [[ ${_NODE_S[n]} == Ready ]] && { ip=${_NODE_IP[n]}; m=${_NODE_N[n]}; break; }; done
@@ -2085,14 +2191,14 @@ _ocs_backup_etcd_one() { # index [user]   user: credentials of this shell instea
     _ocs_info "$name: etcd backup on $m ($ip)${who:+ as $who}${tls:+ (TLS not verified)} → $dest"
     if ! ssh "${_SSH_OPTS[@]}" "core@$ip" sudo /usr/local/bin/cluster-backup.sh "$rdir" >"$base/.last.log" 2>&1; then
         _ocs_err "$name: cluster-backup.sh failed (see $base/.last.log)"; rc=1
-    elif ! (umask 007 && ssh "${_SSH_OPTS[@]}" "core@$ip" sudo tar -cz -C "${rdir%/*}" "${rdir##*/}" | tar -xz -C "$base"); then
+    elif ! (set -o pipefail; umask 007 && ssh "${_SSH_OPTS[@]}" "core@$ip" sudo tar -cz -C "${rdir%/*}" "${rdir##*/}" | tar -xz -C "$base"); then
         _ocs_err "$name: copying the backup failed"; rc=1
     elif ! mv -- "$base/${rdir##*/}" "$dest"; then
         _ocs_err "$name: could not move the backup into $dest"; rc=1
     fi
     ssh "${_SSH_OPTS[@]}" "core@$ip" sudo rm -rf "$rdir" >/dev/null 2>&1
-    if ((rc == 0)) && ! compgen -G "$dest/snapshot_*.db" >/dev/null; then
-        _ocs_err "$name: no snapshot_*.db in $dest"; rc=1
+    if ((rc == 0)) && ! _ocs_backup_complete "$dest"; then
+        _ocs_err "$name: incomplete backup (needs non-empty snapshot_*.db and static_kuberesources_*.tar.gz)"; rc=1
     fi
     if ((rc)); then
         rm -rf -- "$dest" "${base:?}/${rdir##*/}"
@@ -2119,11 +2225,14 @@ usage: ocs backup etcd [cluster]                              one cluster (defau
   options : --keep N (default $OCS_BACKUP_KEEP)      aliases: ocs etcd backup ... / ocs etcdbackup ...
             --with-current-user   find the control-plane node with the credentials of this shell
                                   (active cluster / ocs login of this session) instead of
-                                  <cluster>/auth/kubeconfig; manual runs only, the user must be
+                                  kubeadmin / auth/kubeconfig; manual runs only, the user must be
                                   allowed to list nodes. The node ssh key is still used.
   schedule: clusters.conf columns "site" and "backup" (HH:MM); empty backup = no scheduled backup
-  uses    : $OCS_ROOT/<cluster>/auth/kubeconfig + ssh/ key    settings: ${OCS_SYSTEM_CONFIG%/*}/backup.env
-  TLS     : the node lookup verifies the API certificate; only on a certificate error (x509) it is
+  uses    : node lookup: $OCS_ROOT/<cluster>/auth/kubeadmin-password (oc login as kubeadmin, token revoked
+            afterwards), else / if that login fails auth/kubeconfig; backup: the ssh/ key
+            settings: ${OCS_SYSTEM_CONFIG%/*}/backup.env
+  TLS     : the node lookup verifies the API certificate (kubeadmin login: CA from auth/kubeconfig);
+            only on a certificate error (x509) it is
             retried once without verification, with a warning and tls=insecure in the audit log
 EOF
 }
@@ -2448,7 +2557,7 @@ _ocs_migrate() { # cluster src-dir [--ssh-key file] [--version x.y.z] [--apply] 
 # A run that would delete more than OCS_SYNC_MAX_DELETE % of the files is refused (--force).
 
 # 2: .git and backup.env are no longer synced (both sides must exclude the same paths)
-OCS_SYNC_PROTO=2
+OCS_SYNC_PROTO=3
 
 _ocs_sync_log() { # level message
     local f=$OCS_SYNC_DIR/sync.log
@@ -2489,33 +2598,80 @@ _ocs_sync_treedir() { # id -> REPLY
     return 1
 }
 
-# tree<TAB>path<TAB>type<TAB>size<TAB>mtime<TAB>mode<TAB>user<TAB>group<TAB>link ; "#OK<TAB>tree" after each tree
+# tree<TAB>path<TAB>type<TAB>size<TAB>mtime<TAB>mode<TAB>user<TAB>group<TAB>link<TAB>selinux<TAB>acl
+# "#OK<TAB>tree" after each tree; "#NOSEL" / "#NOACL" when this host cannot report labels / ACLs
+# (both sides then leave that attribute out of the comparison). acl: extended entries only ("" = none).
 _ocs_sync_scan() {
-    local i d bad=$'*[\t\n]*'
+    local i d zfmt='%Z' acl=1 bad=$'*[\t\n]*'
+    if ! { command -v selinuxenabled >/dev/null 2>&1 && selinuxenabled; }; then zfmt='-'; echo '#NOSEL'; fi
+    command -v getfacl >/dev/null 2>&1 || { acl=0; echo '#NOACL'; }
     _ocs_sync_trees
     for i in "${!_ST_ID[@]}"; do
         d=${_ST_DIR[i]}
         [[ -d $d ]] || { printf '#MISSING\t%s\n' "${_ST_ID[i]}"; continue; }
-        find "$d" -mindepth 1 \( -name .ocs-sync -o -name '*.swp' -o -name '*~' -o -name '.*.tmp' \
-            -o -name 'index.lock' -o -name "$bad" -o -path "$d/sync.env" -o -path "$d/sync.env.*" \
-            -o -path "${OCS_ROOT%/}/.git" -o -path "${OCS_SYSTEM_CONFIG%/*}/backup.env" \) -prune \
-            -o -printf "${_ST_ID[i]}\t%P\t%y\t%s\t%T@\t%m\t%u\t%g\t%l\n" || continue
+        {
+            if ((acl)); then
+                getfacl -R -s -E -p -P -- "$d" 2>/dev/null | awk -v root="$d/" '
+                    function unesc(s,  o, i) { o = ""
+                        while ((i = match(s, /\\[0-7][0-7][0-7]/)) > 0) {
+                            o = o substr(s, 1, i - 1) sprintf("%c", substr(s, i + 1, 1) * 64 + substr(s, i + 2, 1) * 8 + substr(s, i + 3, 1))
+                            s = substr(s, i + 4) }
+                        return o s }
+                    /^# file: / { p = unesc(substr($0, 9)); p = (index(p, root) == 1) ? substr(p, length(root) + 1) : ""; a = ""; next }
+                    /^#/ { next }
+                    /^$/ { if (p != "") print "#A\t" p "\t" a; p = ""; next }
+                    { a = a (a == "" ? "" : ",") $0 }
+                    END { if (p != "") print "#A\t" p "\t" a }'
+            fi
+            find "$d" -mindepth 1 \( -name .ocs-sync -o -name '*.swp' -o -name '*~' -o -name '.*.tmp' \
+                -o -name 'index.lock' -o -name .ocs-backup.lock -o -name "$bad" -o -path "$d/sync.env" -o -path "$d/sync.env.*" \
+                -o -path "${OCS_ROOT%/}/.git" -o -path "${OCS_SYSTEM_CONFIG%/*}/backup.env" \) -prune \
+                -o -printf "${_ST_ID[i]}\t%P\t%y\t%s\t%T@\t%m\t%u\t%g\t%l\t$zfmt\n"
+        } | awk -F'\t' '$1 == "#A" { zA[$2] = $3; next } { print $0 "\t" (($2 in zA) ? zA[$2] : "") }'
+        ((PIPESTATUS[0])) && continue
         printf '#OK\t%s\n' "${_ST_ID[i]}"
     done
 }
 
+# current type/size/mtime of paths (stdin, one per line) of a tree -> "path<TAB>type<TAB>size<TAB>mtime"
+# (missing paths are not printed)
+_ocs_sync_stat() { # tree
+    local d p
+    _ocs_sync_treedir "$1" || return 1
+    d=$REPLY
+    while IFS= read -r p; do _ocs_sync_safe_path "$p" && printf '%s\0' "$d/$p"; done |
+        xargs -0r bash -c 'find "$@" -maxdepth 0 -printf "%p\t%y\t%s\t%T@\n" 2>/dev/null; exit 0' ocs-stat |
+        awk -v r="$d/" 'index($0, r) == 1 { print substr($0, length(r) + 1) }'
+}
+
+# content checksums: stdin "tree<TAB>path" -> "tree<TAB>path<TAB>sha256" (regular files only)
+_ocs_sync_sums() {
+    local tree p
+    while IFS=$'\t' read -r tree p; do
+        _ocs_sync_treedir "$tree" && _ocs_sync_safe_path "$p" || continue
+        [[ -f $REPLY/$p && ! -L $REPLY/$p ]] || continue
+        printf '%s\t%s\t%s\n' "$tree" "$p" "$(sha256sum <"$REPLY/$p" | cut -d' ' -f1)"
+    done
+}
+
+# Lock = lease: the running sync renews it every OCS_SYNC_LEASE_RENEW seconds (both hosts).
+# A holder of this host is taken over only when its process is gone; a holder of the other host
+# only when the lease was not renewed for OCS_SYNC_LEASE seconds.
+OCS_SYNC_LEASE=1800 OCS_SYNC_LEASE_RENEW=300
 _ocs_sync_lock() { # holder
-    local d=$OCS_SYNC_DIR/lock age now h
+    local d=$OCS_SYNC_DIR/lock age now h stale=0
     { mkdir -p "$OCS_SYNC_DIR" && chmod 0700 "$OCS_SYNC_DIR"; } || return 1
     if ! mkdir "$d" 2>/dev/null; then
         printf -v now '%(%s)T' -1
         age=$(stat -c %Y "$d" 2>/dev/null || echo "$now")
         h=$(cat "$d/holder" 2>/dev/null)
-        # holder is "<host>:<pid>": a run of this host that no longer exists left it behind
-        if [[ ${h%:*} == "$(_ocs_sync_host)" && ${h##*:} =~ ^[0-9]+$ ]] && ! kill -0 "${h##*:}" 2>/dev/null; then
-            age=0
+        # holder is "<host>:<pid>"
+        if [[ ${h%:*} == "$(_ocs_sync_host)" && ${h##*:} =~ ^[0-9]+$ ]]; then
+            kill -0 "${h##*:}" 2>/dev/null || stale=1
+        elif ((now - age > OCS_SYNC_LEASE)); then
+            stale=1
         fi
-        if ((age == 0 || now - age > 7200)); then
+        if ((stale)); then
             rm -rf -- "$d"
             mkdir "$d" 2>/dev/null || { echo "BUSY"; return 1; }
         else
@@ -2527,6 +2683,12 @@ _ocs_sync_lock() { # holder
     echo OK
 }
 
+_ocs_sync_touch() { # holder  -> renew the lease
+    local d=$OCS_SYNC_DIR/lock
+    [[ $(cat "$d/holder" 2>/dev/null) == "$1" ]] && touch -- "$d"
+    return 0
+}
+
 _ocs_sync_unlock() { # holder
     local d=$OCS_SYNC_DIR/lock
     [[ $(cat "$d/holder" 2>/dev/null) == "$1" ]] && rm -rf -- "$d"
@@ -2536,8 +2698,9 @@ _ocs_sync_unlock() { # holder
 _ocs_sync_safe_path() { [[ -n $1 && $1 != /* && /$1/ != */../* && $1 != *$'\n'* ]]; }
 
 # stdin: "del|bak<TAB>tree<TAB>path"; deletions go to trash/<ts>, replaced paths to conflicts/<ts>
+# prints "<moved> <failed>"; fails when a path could not be moved aside
 _ocs_sync_ops() { # timestamp
-    local ts=$1 op tree p d src dst moved=0 dlist=()
+    local ts=$1 op tree p d src dst moved=0 failed=0 dlist=()
     [[ $ts =~ ^[0-9-]+$ ]] || { echo "bad timestamp" >&2; return 1; }
     while IFS=$'\t' read -r op tree p; do
         _ocs_sync_treedir "$tree" || continue
@@ -2553,17 +2716,18 @@ _ocs_sync_ops() { # timestamp
                 ;;
             *) continue ;;
         esac
-        mkdir -p -- "${dst%/*}" && mv -f -- "$src" "$dst" && ((moved++))
+        if mkdir -p -- "${dst%/*}" && mv -f -- "$src" "$dst"; then moved=$((moved + 1)); else failed=$((failed + 1)); fi
     done
     # deleted folders: only when empty (anything new inside was kept on purpose)
     if ((${#dlist[@]})); then
         while IFS= read -r p; do
             _ocs_sync_treedir "${p%%/*}" || continue
             # keep the (empty) folder in trash too, so a restore brings the whole structure back
-            rmdir -- "$REPLY/${p#*/}" 2>/dev/null && ((moved++)) && mkdir -p -- "$OCS_SYNC_DIR/trash/$ts$REPLY/${p#*/}"
+            rmdir -- "$REPLY/${p#*/}" 2>/dev/null && moved=$((moved + 1)) && mkdir -p -- "$OCS_SYNC_DIR/trash/$ts$REPLY/${p#*/}"
         done < <(printf '%s\n' "${dlist[@]}" | sort -r)
     fi
-    echo "$moved"
+    echo "$moved $failed"
+    ((failed == 0))
 }
 
 _ocs_sync_gc() { # remove trash/conflicts older than OCS_SYNC_KEEP_DAYS
@@ -2595,6 +2759,9 @@ _ocs_sync_agent() {
         scan) _ocs_sync_scan ;;
         lock) [[ ${2:-} =~ ^[A-Za-z0-9._:-]+$ ]] && _ocs_sync_lock "$2" ;;
         unlock) [[ ${2:-} =~ ^[A-Za-z0-9._:-]+$ ]] && _ocs_sync_unlock "$2" ;;
+        touch) [[ ${2:-} =~ ^[A-Za-z0-9._:-]+$ ]] && _ocs_sync_touch "$2" ;;
+        stat) [[ ${2:-} =~ ^[a-z]+$ ]] && _ocs_sync_stat "$2" ;;
+        sums) _ocs_sync_sums ;;
         state-get) [[ ${2:-} =~ ^[A-Za-z0-9._-]+$ ]] && cat -- "$OCS_SYNC_DIR/state.$2" 2>/dev/null; return 0 ;;
         state-put)
             [[ ${2:-} =~ ^[A-Za-z0-9._-]+$ ]] || return 1
@@ -2626,26 +2793,66 @@ _ocs_sync_sshcmd() { # -> _SSH (array) and _SSH_STR (for rsync -e)
 
 _ocs_sync_peer() { "${_SSH[@]}" "root@$_OCS_PEER" "$@"; }
 
-# awk signature of a scan line: content + metadata (directory mtimes are ignored)
-_OCS_SYNC_AWK_SIG='function sg(t,s,m,mo,u,g,l,  x){ if(t=="d") return t"|"mo"|"u"|"g; if(t=="l") return t"|"u"|"g"|"l;
-  x=m; sub(/\..*/,"",x); return t"|"s"|"x"|"mo"|"u"|"g }'
+# Drop the paths of a transfer list whose destination changed since the scan (type, size or file
+# mtime). Paths moved aside on purpose (ops list) are expected to be absent. -> REPLY dropped count
+_ocs_sync_revalidate() { # tree scan-of-destination ops-of-destination current list
+    local n
+    n=$(awk -F'\t' -v t="$1" -v keep="$5.keep" '
+        FILENAME==ARGV[1] { if ($1==t) zE[$2]=($3=="d") ? "d" : $3"\t"$4"\t"$5; next }
+        FILENAME==ARGV[2] { if ($2==t) zE[$3]="-"; next }
+        FILENAME==ARGV[3] { zC[$1]=($2=="d") ? "d" : $2"\t"$3"\t"$4; next }
+        { e=($0 in zE) ? zE[$0] : "-"; c=($0 in zC) ? zC[$0] : "-"
+          if (e==c) print > keep; else n++ }
+        END { print n+0 }' "$2" "$3" "$4" "$5")
+    if [[ -f $5.keep ]]; then mv -f -- "$5.keep" "$5"; else : >"$5"; fi
+    REPLY=${n:-0}
+}
+
+# awk signature of a scan line (fields 3..11, tab-joined): content + metadata, directory mtimes ignored.
+# old=1: signature of protocol 2 (no SELinux label / ACL), used against baselines written by it.
+# nosel / noacl: a side cannot report labels / ACLs, so they are not compared at all.
+_OCS_SYNC_AWK_SIG='function sg(v, old,  a, x, r){ split(v, a, "\t"); x=a[3]; sub(/\..*/,"",x)
+  if(a[1]=="d") r=a[1]"|"a[4]"|"a[5]"|"a[6]; else if(a[1]=="l") r=a[1]"|"a[5]"|"a[6]"|"a[7]
+  else r=a[1]"|"a[2]"|"x"|"a[4]"|"a[5]"|"a[6]
+  if(!old && a[1]!="l"){ if(!nosel) r=r"|"a[8]; if(!noacl) r=r"|"a[9] }
+  return r }
+  function fv(){ return $3"\t"$4"\t"$5"\t"$6"\t"$7"\t"$8"\t"$9"\t"$10"\t"$11 }'
 
 # awk note: names like RS, RT, FS, NR are gawk built-ins; arrays use a "z" prefix
+# "same<TAB>tree<TAB>path<TAB>push|pull": changed on both sides to equal metadata; the caller compares
+# the contents and treats a difference as a conflict (winner: push = this side newer, pull = peer newer).
 _ocs_sync_plan() { # base local remote now localwins-on-tie
     awk -F'\t' -v now="$4" -v settle="$OCS_SYNC_SETTLE" -v tie="$5" "$_OCS_SYNC_AWK_SIG"'
     { f = (FILENAME==ARGV[1]) ? 1 : (FILENAME==ARGV[2]) ? 2 : 3 }
+    /^#NOSEL/ { if (f > 1) nosel=1; next }
+    /^#NOACL/ { if (f > 1) noacl=1; next }
     /^#/ { next }
     { k=$1"\t"$2; zK[k]=1 }
-    f==1 { zB[k]=sg($3,$4,$5,$6,$7,$8,$9); next }
-    f==2 { zL[k]=sg($3,$4,$5,$6,$7,$8,$9); zLT[k]=$3; zLM[k]=$5+0; next }
-    f==3 { zR[k]=sg($3,$4,$5,$6,$7,$8,$9); zRT[k]=$3; zRM[k]=$5+0; next }
+    f==1 { zBV[k]=fv(); zBO[k]=(NF < 11); next }
+    f==2 { zLV[k]=fv(); zLT[k]=$3; zLM[k]=$5+0; next }
+    f==3 { zRV[k]=fv(); zRT[k]=$3; zRM[k]=$5+0; next }
     END {
       for (k in zK) {
-        b=(k in zB)?zB[k]:""; l=(k in zL)?zL[k]:""; r=(k in zR)?zR[k]:""
+        old=(k in zBO)?zBO[k]:0
+        b=(k in zBV)?sg(zBV[k],old):""; l=(k in zLV)?sg(zLV[k],old):""; r=(k in zRV)?sg(zRV[k],old):""
+        L=(k in zLV)?sg(zLV[k],0):""; R=(k in zRV)?sg(zRV[k],0):""
         lc=(l!=b); rc=(r!=b)
-        if (!lc && !rc) continue
-        if (lc && rc && l==r) continue
-        if ((lc && zLT[k]=="f" && zLM[k]>now-settle) || (rc && zRT[k]=="f" && zRM[k]>now-settle)) { print "skip\t"k; continue }
+        if (!lc && !rc) {
+          # baseline of protocol 2: label / ACL differences between the sides are settled once
+          if (!old || L==R) continue
+          lc=1; rc=1
+        }
+        inflight=((lc && zLT[k]=="f" && zLM[k]>now-settle) || (rc && zRT[k]=="f" && zRM[k]>now-settle))
+        if (lc && rc && L==R) {
+          # identical metadata on both sides: only a both-sides change of a file needs a content check
+          if (b!="" && zLT[k]=="f") {
+            if (inflight) print "skip\t"k
+            else print "same\t"k"\t"((zLM[k]>zRM[k] || (zLM[k]==zRM[k] && tie)) ? "push" : "pull")
+          }
+          continue
+        }
+        if (inflight) { print "skip\t"k; continue }
+        l=L; r=R
         if (lc && !rc) {
           if (l=="") print "rdel\t"k
           else { if (r!="" && zRT[k]!=zLT[k]) print "rbak\t"k; print "push\t"k }
@@ -2669,15 +2876,17 @@ _ocs_sync_plan() { # base local remote now localwins-on-tie
 _ocs_sync_newstate() { # base local remote
     awk -F'\t' "$_OCS_SYNC_AWK_SIG"'
     { f = (FILENAME==ARGV[1]) ? 1 : (FILENAME==ARGV[2]) ? 2 : 3 }
+    /^#NOSEL/ { if (f > 1) nosel=1; next }
+    /^#NOACL/ { if (f > 1) noacl=1; next }
     /^#/ { next }
     { k=$1"\t"$2 }
     f==1 { zBL[k]=$0; next }
-    f==2 { zLL[k]=$0; zLS[k]=sg($3,$4,$5,$6,$7,$8,$9); zK[k]=1; next }
-    f==3 { zRS[k]=sg($3,$4,$5,$6,$7,$8,$9); zK[k]=1; next }
+    f==2 { zLL[k]=$0; zLV[k]=fv(); zK[k]=1; next }
+    f==3 { zRV[k]=fv(); zK[k]=1; next }
     END {
       d=0
       for (k in zK) {
-        if ((k in zLS) && (k in zRS) && zLS[k]==zRS[k]) print zLL[k]
+        if ((k in zLV) && (k in zRV) && sg(zLV[k],0)==sg(zRV[k],0)) print zLL[k]
         else { d++; if (k in zBL) print zBL[k] }
       }
       print "#diff\t" d
@@ -2718,7 +2927,7 @@ _ocs_sync() {
 
 _ocs_sync_run() { # [peer] [--dry-run] [--force] [-q]
     local peer=${OCS_SYNC_PEER:-} dry=0 force=0 me hello kv t0 t1 rt skew rproto rhost rroot retc tmp ts holder
-    local lgen rgen tie=0 n_del n_base pct i tree d k rc=0 res failed=0 a ndiff='?' ntotal='?'
+    local lgen rgen tie=0 n_del n_base pct i tree d k rc=0 res failed=0 a ndiff='?' ntotal='?' hb nl nr nb post=0
     local -A cnts=()
     while (($#)); do
         case $1 in
@@ -2760,15 +2969,28 @@ _ocs_sync_run() { # [peer] [--dry-run] [--force] [-q]
     ((skew <= OCS_SYNC_MAX_SKEW)) || { _ocs_sync_log err "clock difference to $peer is ${skew}s (max $OCS_SYNC_MAX_SKEW): fix time sync (chrony) first"; return 1; }
 
     holder="$me:$$"
-    res=$(_ocs_sync_lock "$holder") || { _ocs_sync_log info "local sync already running (${res#BUSY }), skipped"; return 0; }
+    tmp=$(mktemp -d "$OCS_SYNC_DIR/run.XXXX") || { _ocs_sync_log err "cannot create a temporary folder in $OCS_SYNC_DIR"; return 1; }
+    res=$(_ocs_sync_lock "$holder") || { rm -rf -- "$tmp"; _ocs_sync_log info "local sync already running (${res#BUSY }), skipped"; return 0; }
     res=$(_ocs_sync_peer lock "$holder") || {
         _ocs_sync_unlock "$holder"
+        rm -rf -- "$tmp"
         _ocs_sync_log info "$peer is busy (${res#BUSY }), skipped"
         return 0
     }
-    tmp=$(mktemp -d "$OCS_SYNC_DIR/run.XXXX") || return 1
+    # renew both leases while running (a long first sync must not look stale to the other host)
+    (
+        # sleep in the background + wait: a TERM ends the sleep as well (no orphan left behind)
+        trap 'kill "$sp" 2>/dev/null; exit 0' TERM
+        while :; do
+            sleep "$OCS_SYNC_LEASE_RENEW" & sp=$!
+            wait "$sp"
+            _ocs_sync_touch "$holder"
+            _ocs_sync_peer touch "$holder"
+        done
+    ) </dev/null >/dev/null 2>&1 &
+    hb=$!
     # shellcheck disable=SC2064
-    trap "_ocs_sync_peer unlock '$holder' >/dev/null 2>&1; _ocs_sync_unlock '$holder'; rm -rf -- '$tmp'; trap - RETURN INT TERM" RETURN
+    trap "kill $hb 2>/dev/null; _ocs_sync_peer unlock '$holder' >/dev/null 2>&1; _ocs_sync_unlock '$holder'; rm -rf -- '$tmp'; trap - RETURN INT TERM" RETURN
     trap 'return 130' INT TERM
 
     # baseline: the newer of the two copies (an interrupted run may have written only one)
@@ -2792,6 +3014,21 @@ _ocs_sync_run() { # [peer] [--dry-run] [--force] [-q]
         _ocs_sync_log err "planning failed, nothing done: $(head -1 "$tmp/awk.err")"
         return 1
     fi
+    # changed on both sides to the same size and mtime: compare the contents, a difference is a conflict
+    if grep -q '^same' "$tmp/plan.u"; then
+        awk -F'\t' '$1=="same" {print $2"\t"$3}' "$tmp/plan.u" >"$tmp/same"
+        _ocs_sync_sums <"$tmp/same" >"$tmp/sums.l"
+        if _ocs_sync_peer sums <"$tmp/same" >"$tmp/sums.r"; then
+            awk -F'\t' 'FILENAME==ARGV[1] {zS[$1"\t"$2]=$3; next}
+                FILENAME==ARGV[2] {zT[$1"\t"$2]=$3; next}
+                $1=="same" { k=$2"\t"$3; if ((k in zS) && (k in zT) && zS[k]!=zT[k]) print $4"c\t"k }' \
+                "$tmp/sums.l" "$tmp/sums.r" "$tmp/plan.u" >"$tmp/plan.c"
+            cat -- "$tmp/plan.c" >>"$tmp/plan.u"
+        else
+            _ocs_sync_log warn "could not compare contents on $peer; same-size changes are checked next run"
+        fi
+        sed -i '/^same\t/d' "$tmp/plan.u"
+    fi
     sort -t$'\t' -k2,2 -k3,3 "$tmp/plan.u" >"$tmp/plan"
     while IFS=$'\t' read -r a _; do cnts[$a]=$((${cnts[$a]:-0} + 1)); done <"$tmp/plan"
 
@@ -2808,14 +3045,27 @@ _ocs_sync_run() { # [peer] [--dry-run] [--force] [-q]
         _ocs_sync_log err "folder(s) $k deleted on one side: refusing to delete them on the other. If intended: ocs sync $peer --force"
         return 1
     fi
-    for a in l r; do
-        k=${cnts[${a}del]:-0}
-        n_del=$(grep -vc '^#' "$tmp/$a")
-        pct=$((n_del ? k * 100 / n_del : 100))
-        if ((k > 20 && pct > OCS_SYNC_MAX_DELETE && !force)); then
-            _ocs_sync_log err "refusing to delete $k of $n_del paths on $([[ $a == l ]] && echo "$me" || echo "$peer") (${pct}% > ${OCS_SYNC_MAX_DELETE}%). Check both sides, then: ocs sync $peer --force"
+    # per tree: a tree that had files but is empty on one side (not mounted?) is never mirrored, and
+    # a run may not delete more than OCS_SYNC_MAX_DELETE % of a tree (small numbers excepted)
+    _ocs_sync_trees
+    for tree in "${_ST_ID[@]}"; do
+        nb=$(awk -F'\t' -v t="$tree" '$1==t' "$tmp/base" | wc -l)
+        nl=$(awk -F'\t' -v t="$tree" '$1==t' "$tmp/l" | wc -l)
+        nr=$(awk -F'\t' -v t="$tree" '$1==t' "$tmp/r" | wc -l)
+        _ocs_sync_treedir "$tree"; d=$REPLY
+        if ((nb && (nl == 0 || nr == 0))) && ((!force)); then
+            _ocs_sync_log err "$d is empty on $( ((nl == 0)) && echo "$me" || echo "$peer") but had $nb paths (not mounted?): nothing done. If intended: ocs sync $peer --force"
             return 1
         fi
+        for a in l r; do
+            k=$(awk -F'\t' -v a="${a}del" -v t="$tree" '$1==a && $2==t' "$tmp/plan" | wc -l)
+            n_del=$([[ $a == l ]] && echo "$nl" || echo "$nr")
+            pct=$((n_del ? k * 100 / n_del : 100))
+            if ((k > 20 && pct > OCS_SYNC_MAX_DELETE && !force)); then
+                _ocs_sync_log err "refusing to delete $k of $n_del paths of $d on $([[ $a == l ]] && echo "$me" || echo "$peer") (${pct}% > ${OCS_SYNC_MAX_DELETE}%). Check both sides, then: ocs sync $peer --force"
+                return 1
+            fi
+        done
     done
 
     printf -v res 'sent %s, received %s, deleted here %s / on %s %s, conflicts %s, postponed %s' \
@@ -2842,8 +3092,14 @@ _ocs_sync_run() { # [peer] [--dry-run] [--force] [-q]
     # 1. replaced paths and deletions (to conflicts/ and trash/)
     awk -F'\t' '$1=="lbak"{print "bak\t"$2"\t"$3} $1=="ldel"{print "del\t"$2"\t"$3}' "$tmp/plan" >"$tmp/ops.l"
     awk -F'\t' '$1=="rbak"{print "bak\t"$2"\t"$3} $1=="rdel"{print "del\t"$2"\t"$3}' "$tmp/plan" >"$tmp/ops.r"
-    [[ -s $tmp/ops.l ]] && _ocs_sync_ops "$ts" <"$tmp/ops.l" >/dev/null
-    [[ -s $tmp/ops.r ]] && { _ocs_sync_peer ops "$ts" <"$tmp/ops.r" >/dev/null || failed=1; }
+    if [[ -s $tmp/ops.l ]] && ! k=$(_ocs_sync_ops "$ts" <"$tmp/ops.l"); then
+        _ocs_sync_log err "could not move ${k#* } path(s) aside into $OCS_SYNC_DIR on $me (disk full?): nothing transferred"
+        return 1
+    fi
+    if [[ -s $tmp/ops.r ]] && ! k=$(_ocs_sync_peer ops "$ts" <"$tmp/ops.r"); then
+        _ocs_sync_log err "could not move ${k#* } path(s) aside on $peer (disk full?): nothing transferred"
+        return 1
+    fi
 
     # 2. transfers: per tree and direction; conflict winners keep the loser in conflicts/
     _ocs_sync_trees
@@ -2852,10 +3108,21 @@ _ocs_sync_run() { # [peer] [--dry-run] [--force] [-q]
         for a in push pushc pull pullc; do
             awk -F'\t' -v a="$a" -v t="$tree" '$1==a && $2==t {print $3}' "$tmp/plan" >"$tmp/list"
             [[ -s $tmp/list ]] || continue
+            # the destination may have been edited since the scan: such paths wait for the next run
+            if [[ $a == push* ]]; then
+                _ocs_sync_peer stat "$tree" <"$tmp/list" >"$tmp/cur" || { failed=1; continue; }
+                _ocs_sync_revalidate "$tree" "$tmp/r" "$tmp/ops.r" "$tmp/cur" "$tmp/list"
+            else
+                _ocs_sync_stat "$tree" <"$tmp/list" >"$tmp/cur"
+                _ocs_sync_revalidate "$tree" "$tmp/l" "$tmp/ops.l" "$tmp/cur" "$tmp/list"
+            fi
+            post=$((post + REPLY))
+            [[ -s $tmp/list ]] || continue
             local -a ro=()
             # shellcheck disable=SC2206
             ro=($OCS_SYNC_RSYNC_OPTS --files-from="$tmp/list" -e "$_SSH_STR")
-            [[ $a == *c ]] && ro+=(--backup --backup-dir="$OCS_SYNC_DIR/conflicts/$ts$d")
+            # conflicts: the loser goes to conflicts/; -I also transfers equal size + mtime (contents differ)
+            [[ $a == *c ]] && ro+=(-I --backup --backup-dir="$OCS_SYNC_DIR/conflicts/$ts$d")
             if [[ $a == push* ]]; then
                 rsync "${ro[@]}" -- "$d/" "root@$peer:$d/" 2>>"$tmp/rsync.err"
             else
@@ -2867,6 +3134,7 @@ _ocs_sync_run() { # [peer] [--dry-run] [--force] [-q]
         done
     done
     [[ -s $tmp/rsync.err ]] && _ocs_sync_log warn "rsync: $(grep -v '^$' "$tmp/rsync.err" | tail -3 | tr '\n' ' ')"
+    ((post)) && _ocs_sync_log info "$post path(s) changed during the sync: transferred next run"
 
     # 3. new baseline from what is now identical on both sides
     _ocs_sync_scan >"$tmp/l2"
@@ -3084,10 +3352,32 @@ _ocs_sync_conflicts() {
 
 # ---------------------------------------------------------------- misc ---
 
+# Mask credentials in a command line before it is logged (history file, syslog, audit):
+# --token / --password values, Bearer and sha256~ tokens, *PASSWORD* / *TOKEN* / *SECRET* = values,
+# and -p <password> of login commands.
+_ocs_redact() { # text -> REPLY
+    local t=$1 out re
+    local -a res=(
+        '(--token[= ]+|--password[= ]+|[Bb]earer[[:space:]]+|sha256~)[^[:space:]"'"'"']+'
+        '([A-Za-z0-9_]*([Pp][Aa][Ss][Ss]([Ww][Oo]?[Rr]?[Dd])?|[Tt][Oo][Kk][Ee][Nn]|[Ss][Ee][Cc][Rr][Ee][Tt])[A-Za-z0-9_]*=)[^[:space:]]+'
+    )
+    [[ $t == *login* ]] && res+=('((^|[[:space:]])-p[[:space:]]*)[^[:space:]]+')
+    for re in "${res[@]}"; do
+        out=''
+        while [[ $t =~ $re ]]; do
+            out+="${t%%"${BASH_REMATCH[0]}"*}${BASH_REMATCH[1]}***"
+            t=${t#*"${BASH_REMATCH[0]}"}
+        done
+        t=$out$t
+    done
+    REPLY=$t
+}
+
 _ocs_audit() { # action cluster [extra key=value]
     [[ $OCS_AUDIT == 1 ]] || return 0
-    local msg="action=$1 cluster=$2 owner=$_OCS_OWNER user=${USER:-?} from=${SSH_CLIENT%% *} session=${OCS_SESSION:-?}"
-    [[ -n ${3:-} ]] && msg+=" $3"
+    local sc=${SSH_CLIENT:-} msg
+    msg="action=$1 cluster=$2 owner=${_OCS_OWNER:-?} user=${USER:-?} from=${sc%% *} session=${OCS_SESSION:-?}"
+    [[ -n ${3:-} ]] && { _ocs_redact "$3"; msg+=" $REPLY"; }
     _ocs_mkdir "$OCS_STATE_DIR" && printf '%(%F %T)T %s\n' -1 "$msg" >>"$OCS_STATE_DIR/audit.log" 2>/dev/null
     command -v logger >/dev/null 2>&1 && logger -t ocs -- "$msg" 2>/dev/null
     return 0
@@ -3381,8 +3671,8 @@ ${b}${c}⎈ ocs${z} ${d}v$OCS_VERSION — OpenShift Cluster Supertool${z}
   ${b}ocs ssh${z} [node] [cmd]        ssh core@node with the cluster key (picker if omitted)
   ${b}ocs apply${z} [-y] [path...]    diff + apply manifests/ (or given paths) to the current cluster
   ${b}ocs backup etcd${z} [name | --all | -s site | -e env | -m regex] [--keep N] [--with-current-user]
-                            etcd snapshot via a control-plane node (cluster folder kubeconfig, or this
-                            shell's login with --with-current-user; node ssh key)
+                            etcd snapshot via a control-plane node (node lookup: auth/kubeadmin-password,
+                            else auth/kubeconfig, or this shell's login with --with-current-user; node ssh key)
   ${b}ocs backup etcd set-timer${z} -s site | unset-timer | status
                             scheduled backups of a site on this bastion ("backup" column, HH:MM)
   ${b}ocs fix-perms${z} [name|--all]  group-share a folder ($OCS_GROUP)
@@ -3479,7 +3769,7 @@ ocs() {
         version | -v | --version) echo "ocs $OCS_VERSION ($_OCS_SELF)" ;;
         reload) _ocs_reload ;;
         history | hist) _ocs_history "$@" ;;
-        sync) _ocs_sync "$@" ;;
+        sync) (_ocs_sync "$@") ;;
         sync-agent) _ocs_sync_agent "$@" ;;
         cd) _ocs_cd "$@" ;;
         dir) _ocs_dir "$@" ;;
@@ -3510,14 +3800,15 @@ ocs() {
 #   <time> <tz>  cluster=  ns=  user=<OCP user>  rc=  dur=  owner=<person>  linux=<account>  session=  cmd=<command>
 _ocs_hist_write() { # start-epoch duration rc cluster ns ocp-user command
     [[ $OCS_HISTORY == 1 ]] || return 0
-    local cmd=${7//$'\n'/ ⏎ } f=$OCS_STATE_DIR/history.log lu=${USER:-$(id -un 2>/dev/null)} ou=${6:--}
+    local cmd=${7//$'\n'/ ⏎ } f=$OCS_STATE_DIR/history.log lu=${USER:-$(id -un 2>/dev/null)} ou=${6:--} sc=${SSH_CLIENT:-}
     cmd=${cmd//$'\t'/ }
+    _ocs_redact "$cmd"; cmd=$REPLY
     ou=${ou// /_}
     _ocs_mkdir "$OCS_STATE_DIR" || return 0
     (umask 077 && printf '%(%F %T %z)T  cluster=%s  ns=%s  user=%s  rc=%s  dur=%ss  owner=%s  linux=%s  session=%s  cmd=%s\n' "$1" \
         "${4:--}" "${5:--}" "$ou" "$3" "$2" "${_OCS_OWNER:-?}" "${lu:-?}" "${OCS_SESSION:-?}" "$cmd" >>"$f") 2>/dev/null
     if [[ $OCS_HISTORY_SYSLOG == 1 ]] && command -v logger >/dev/null 2>&1; then
-        logger -t ocs-history -- "cluster=${4:--} ns=${5:--} user=$ou rc=$3 dur=${2}s owner=${_OCS_OWNER:-?} linux=${lu:-?} from=${SSH_CLIENT%% *} session=${OCS_SESSION:-?} cmd=$cmd" 2>/dev/null
+        logger -t ocs-history -- "cluster=${4:--} ns=${5:--} user=$ou rc=$3 dur=${2}s owner=${_OCS_OWNER:-?} linux=${lu:-?} from=${sc%% *} session=${OCS_SESSION:-?} cmd=$cmd" 2>/dev/null
     fi
     return 0
 }
@@ -3779,6 +4070,8 @@ if [[ ${BASH_SOURCE[0]} == "$0" ]]; then
     ocs "$@"
     _rc=$?
     _ocs_hist_exec "$_rc"
+    # runtime files of this process (ssh key copies, isolated kubeconfigs, logins of its own session)
+    [[ -d $OCS_RUNTIME_DIR/$$ ]] && _ocs_drop_dir "$OCS_RUNTIME_DIR/$$"
     exit $_rc
 fi
 
@@ -3789,7 +4082,16 @@ complete -F _ocs_complete ocs
 _ocs_cleanup_stale
 
 if [[ $- == *i* ]]; then
-    [[ -z $(trap -p EXIT) ]] && trap '_ocs_cleanup_self' EXIT
+    # keep an EXIT trap the user already has: ocs cleanup runs first, then the user's command
+    _ocs_old_exit=$(trap -p EXIT)
+    if [[ -z $_ocs_old_exit ]]; then
+        trap '_ocs_cleanup_self' EXIT
+    elif [[ $_ocs_old_exit != *_ocs_cleanup_self* ]]; then
+        eval "_ocs_old_exit=(${_ocs_old_exit})"
+        # shellcheck disable=SC2064
+        trap "_ocs_cleanup_self; ${_ocs_old_exit[2]}" EXIT
+    fi
+    unset _ocs_old_exit
 
     # the hook drives both the prompt and the command history log
     if [[ $(declare -p PROMPT_COMMAND 2>/dev/null) == 'declare -a'* ]]; then
