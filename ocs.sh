@@ -17,7 +17,7 @@ if [ -z "${BASH_VERSION:-}" ] || [ "${BASH_VERSINFO[0]}" -lt 4 ]; then
     return 1 2>/dev/null || exit 1
 fi
 
-OCS_VERSION="0.6.1"
+OCS_VERSION="0.6.2"
 _OCS_WARNED=${_OCS_WARNED:-}
 _OCS_SELF=$(readlink -f -- "${BASH_SOURCE[0]}" 2>/dev/null || printf '%s' "${BASH_SOURCE[0]}")
 _ocs_mtime() { stat -c %Y -- "$1" 2>/dev/null || stat -f %m -- "$1" 2>/dev/null; }
@@ -2126,10 +2126,12 @@ _ocs_backup_etcd_one() { # index [user]
 
 _ocs_backup_etcd_run() { # index [user]   user: credentials of this shell instead of the cluster folder's
     local i=$1 user=${2:-} name=${_OCS_N[$1]} d=${_OCS_R[$1]} src='' tmpkc key base ts dest m ip rdir rc=0 n who='' tls='' ka=''
+    # creds: where the node lookup credentials came from (shown and audited); kaerr: why kubeadmin was not used
+    local creds=kubeconfig kaerr='' via=''
     [[ -n $d ]] || { _ocs_warn "$name: no cluster folder ($OCS_ROOT/$name), skipped"; return 2; }
     if [[ -n $user ]]; then
         _ocs_backup_user_kc "$i" || { _ocs_err "$name: not logged in in this session (ocs login $name, or ocs $name)"; return 1; }
-        src=$REPLY
+        src=$REPLY creds=session
     elif _ocs_kubeadmin_file "$d"; then
         # 1st choice: kubeadmin with auth/kubeadmin-password (the scheduled backups need no personal login)
         ka=$REPLY
@@ -2148,16 +2150,26 @@ _ocs_backup_etcd_run() { # index [user]   user: credentials of this shell instea
     tmpkc=$(mktemp) || return 1
     if [[ -n $ka ]]; then
         if _ocs_backup_kubeadmin_login "$i" "$ka" "$tmpkc"; then
-            who=kubeadmin tls=$_OCS_KA_TLS
+            # the identity the API reports for the new token (kubeadmin is "kube:admin")
+            who=$(KUBECONFIG=$tmpkc oc whoami --request-timeout="${OCS_TIMEOUT}s" 2>/dev/null)
+            if [[ -n $who ]]; then
+                creds=kubeadmin tls=$_OCS_KA_TLS
+            else
+                kaerr="login not confirmed by oc whoami"
+            fi
         else
+            kaerr=$_OCS_KA_ERR
+        fi
+        if [[ -n $kaerr ]]; then
             src=$d/auth/kubeconfig
             if [[ ! -r $src ]]; then
                 rm -f -- "$tmpkc" "$tmpkc.ca"
-                _ocs_err "$name: kubeadmin login failed ($_OCS_KA_ERR) and $src is not readable"
-                _ocs_audit backup "$name" "result=failed as=kubeadmin"
+                _ocs_err "$name: kubeadmin login failed ($kaerr) and $src is not readable"
+                _ocs_audit backup "$name" "result=failed creds=none kubeadmin_error=\"$kaerr\""
                 return 1
             fi
-            _ocs_warn "$name: kubeadmin login failed ($_OCS_KA_ERR); using auth/kubeconfig"
+            _ocs_warn "$name: kubeadmin login failed ($kaerr); using auth/kubeconfig"
+            : >"$tmpkc"
         fi
     fi
     [[ -n $src ]] && cp -f -- "$src" "$tmpkc"
@@ -2172,8 +2184,9 @@ _ocs_backup_etcd_run() { # index [user]   user: credentials of this shell instea
         [[ -n $who ]] || { rm -f -- "$tmpkc" "$tmpkc.ca"; _ocs_err "$name: session login not valid any more (ocs login $name)"; return 1; }
     fi
     # the kubeadmin token is only needed for the lookup: revoke it
-    [[ $who == kubeadmin && -z $user ]] && KUBECONFIG=$tmpkc oc logout --request-timeout="${OCS_TIMEOUT}s" >/dev/null 2>&1
+    [[ $creds == kubeadmin ]] && KUBECONFIG=$tmpkc oc logout --request-timeout="${OCS_TIMEOUT}s" >/dev/null 2>&1
     rm -f -- "$tmpkc" "$tmpkc.ca"
+    local aud="creds=$creds${who:+ as=$who}${tls:+ tls=$tls}${kaerr:+ kubeadmin_error=\"$kaerr\"}"
     ip=''
     for n in "${!_NODE_N[@]}"; do [[ ${_NODE_S[n]} == Ready ]] && { ip=${_NODE_IP[n]}; m=${_NODE_N[n]}; break; }; done
     if [[ -z $ip ]]; then
@@ -2186,7 +2199,7 @@ _ocs_backup_etcd_run() { # index [user]   user: credentials of this shell instea
         else
             _ocs_err "$name: no control-plane node found (API reachable? kubeconfig valid?)"
         fi
-        _ocs_audit backup "$name" "result=failed${tls:+ tls=$tls}${who:+ as=$who}"
+        _ocs_audit backup "$name" "result=failed $aud"
         return 1
     fi
 
@@ -2198,7 +2211,12 @@ _ocs_backup_etcd_run() { # index [user]   user: credentials of this shell instea
     rdir=/home/core/assets/backup/ocs-$ts
     _ocs_ssh_opts "$d" "$key"
     _SSH_OPTS+=(-o BatchMode=yes)
-    _ocs_info "$name: etcd backup on $m ($ip)${who:+ as $who}${tls:+ (TLS not verified)} → $dest"
+    case $creds in
+        kubeadmin) via="as $who, auth/kubeadmin-password" ;;
+        session) via="as $who, session login" ;;
+        *) via="auth/kubeconfig" ;;
+    esac
+    _ocs_info "$name: etcd backup on $m ($ip) [$via]${tls:+ (TLS not verified)} → $dest"
     if ! ssh "${_SSH_OPTS[@]}" "core@$ip" sudo /usr/local/bin/cluster-backup.sh "$rdir" >"$base/.last.log" 2>&1; then
         _ocs_err "$name: cluster-backup.sh failed (see $base/.last.log)"; rc=1
     elif ! (set -o pipefail; umask 007 && ssh "${_SSH_OPTS[@]}" "core@$ip" sudo tar -cz -C "${rdir%/*}" "${rdir##*/}" | tar -xz -C "$base"); then
@@ -2212,7 +2230,7 @@ _ocs_backup_etcd_run() { # index [user]   user: credentials of this shell instea
     fi
     if ((rc)); then
         rm -rf -- "$dest" "${base:?}/${rdir##*/}"
-        _ocs_audit backup "$name" "result=failed${tls:+ tls=$tls}${who:+ as=$who}"
+        _ocs_audit backup "$name" "result=failed $aud"
         return 1
     fi
     chgrp -R "$OCS_GROUP" "$dest" 2>/dev/null
@@ -2220,7 +2238,7 @@ _ocs_backup_etcd_run() { # index [user]   user: credentials of this shell instea
     # retention: newest OCS_BACKUP_KEEP timestamped folders
     mapfile -t n < <(cd "$base" && ls -1d [0-9]*-[0-9]* 2>/dev/null | sort -rV | tail -n +$((OCS_BACKUP_KEEP + 1)))
     ((${#n[@]})) && (cd "$base" && rm -rf -- "${n[@]}")
-    _ocs_audit backup "$name" "result=ok dest=$dest${tls:+ tls=$tls}${who:+ as=$who}"
+    _ocs_audit backup "$name" "result=ok dest=$dest $aud"
     _ocs_ok "$name: $(du -sh "$dest" 2>/dev/null | cut -f1) in $dest (kept: $(cd "$base" && ls -1d [0-9]*-[0-9]* | wc -l)/$OCS_BACKUP_KEEP)"
 }
 

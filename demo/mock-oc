@@ -243,6 +243,8 @@ case "${1:-} ${2:-}" in
 Verify you have provided the correct credentials."
         fi
         mkdir -p "$(dirname "$kc")"
+        # like OpenShift: the kubeadmin identity is kube:admin
+        [[ $u == kubeadmin ]] && u=kube:admin
         printf '# mock kubeconfig\nserver: %s\nuser: %s\nnamespace: default\n' "$srv" "$u" >"$kc"
         # like oc: --certificate-authority is stored as a path, not embedded
         if [[ -n $ca ]]; then
