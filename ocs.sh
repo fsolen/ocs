@@ -2397,6 +2397,9 @@ Description=ocs etcd backup check every $tick min (site $site)
 
 [Timer]
 OnBootSec=3min
+# first run 1 min after the timer starts: OnUnitActiveSec alone never fires when the service
+# has not run yet, and OnBootSec has long passed when the timer is enabled on a running host
+OnActiveSec=1min
 OnUnitActiveSec=${tick}min
 AccuracySec=30s
 Persistent=true
@@ -3234,6 +3237,9 @@ Description=ocs sync every $1 minute(s)
 
 [Timer]
 OnBootSec=5min
+# first run 1 min after the timer starts: OnUnitActiveSec alone never fires when the service
+# has not run yet, and OnBootSec has long passed when the timer is enabled on a running host
+OnActiveSec=1min
 OnUnitActiveSec=${1}min
 RandomizedDelaySec=30
 Persistent=true

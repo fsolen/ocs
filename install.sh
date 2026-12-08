@@ -272,6 +272,17 @@ ENVEOF
             warn "backup root $bro missing or not writable by root (NFS root_squash?): the timer runs as root"
         fi
     fi
+    # timers of ocs <= 0.6.1 had no OnActiveSec: never fired after being enabled on a running host
+    for t in ocs-etcd-backup ocs-sync; do
+        f=$UNIT_DIR/$t.timer
+        if [[ ! -f $f ]] || grep -q '^OnActiveSec=' "$f"; then continue; fi
+        sed -i '/^\[Timer\]/a OnActiveSec=1min' "$f"
+        if [[ -d /run/systemd/system ]]; then
+            systemctl daemon-reload >/dev/null 2>&1 || true
+            systemctl is-enabled "$t.timer" >/dev/null 2>&1 && { systemctl restart "$t.timer" >/dev/null 2>&1 || true; }
+        fi
+        fix "$t.timer repaired (first run 1 min after start)"
+    done
     # etcd backups are scheduled per site and bastion: ocs backup etcd set-timer -s <site>
     # (the timer of older versions backed up every cluster from every bastion: removed)
     if [[ -f $UNIT_DIR/ocs-etcd-backup.service ]] && grep -q 'backup etcd --all' "$UNIT_DIR/ocs-etcd-backup.service"; then
