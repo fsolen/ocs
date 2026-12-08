@@ -17,7 +17,7 @@ if [ -z "${BASH_VERSION:-}" ] || [ "${BASH_VERSINFO[0]}" -lt 4 ]; then
     return 1 2>/dev/null || exit 1
 fi
 
-OCS_VERSION="0.6.2"
+OCS_VERSION="0.6.3"
 _OCS_WARNED=${_OCS_WARNED:-}
 _OCS_SELF=$(readlink -f -- "${BASH_SOURCE[0]}" 2>/dev/null || printf '%s' "${BASH_SOURCE[0]}")
 _ocs_mtime() { stat -c %Y -- "$1" 2>/dev/null || stat -f %m -- "$1" 2>/dev/null; }
@@ -3318,22 +3318,59 @@ EOF
 }
 
 # "next     2026-12-04 15:27:45 (in 4 min) · last 15:17:29" from systemd
+# systemd timespan ("1d 2h 3min 4.5s", "750ms") -> REPLY whole seconds; fails for "", "0", "n/a", "infinity"
+_ocs_timespan_s() {
+    local t n u sum=0
+    for t in $1; do
+        [[ $t =~ ^([0-9]+)(\.[0-9]+)?([^0-9.]*)$ ]] || return 1
+        n=${BASH_REMATCH[1]} u=${BASH_REMATCH[3]}
+        case $u in
+            y) sum=$((sum + n * 31557600)) ;; month) sum=$((sum + n * 2630016)) ;; w) sum=$((sum + n * 604800)) ;;
+            d) sum=$((sum + n * 86400)) ;; h) sum=$((sum + n * 3600)) ;; min) sum=$((sum + n * 60)) ;;
+            s | '') sum=$((sum + n)) ;; ms | us | µs | ns) ;;
+            *) return 1 ;;
+        esac
+    done
+    ((sum > 0)) || return 1
+    REPLY=$sum
+}
+
+# next run of a timer as epoch seconds -> REPLY. Realtime (OnCalendar) or monotonic (OnActiveSec /
+# OnUnitActiveSec: time since boot, converted with /proc/uptime).
+_ocs_timer_next() { # unit
+    local v up mono now
+    v=$(systemctl show "$1" -p NextElapseUSecRealtime --value 2>/dev/null)
+    if [[ -n $v && $v != n/a && $v != 0 ]] && REPLY=$(date -d "$v" +%s 2>/dev/null); then
+        return 0
+    fi
+    v=$(systemctl show "$1" -p NextElapseUSecMonotonic --value 2>/dev/null)
+    _ocs_timespan_s "$v" || return 1
+    mono=$REPLY
+    read -r up _ </proc/uptime 2>/dev/null || return 1
+    printf -v now '%(%s)T' -1
+    REPLY=$((now + mono - ${up%.*}))
+}
+
 _ocs_sync_timer_line() {
     command -v systemctl >/dev/null 2>&1 && [[ -d /run/systemd/system ]] || return 0
-    local nx la ns now st
+    local la ns now st
     st=$(systemctl is-active ocs-sync.timer 2>/dev/null)
     if [[ $st != active ]]; then
         printf '   %-8s %stimer %s%s\n' next "$_oc_r" "${st:-missing}" "$_oc_0"
         return 0
     fi
-    nx=$(systemctl show ocs-sync.timer -p NextElapseUSecRealtime --value 2>/dev/null)
+    # a run in progress: its result is written when it finishes
+    if [[ $(systemctl is-active ocs-sync.service 2>/dev/null) == activating ]]; then
+        la=$(systemctl show ocs-sync.service -p ExecMainStartTimestamp --value 2>/dev/null)
+        printf '   %-8s %srunning now%s%s\n' now "$_oc_y" "${la:+ (since $(date -d "$la" +%T 2>/dev/null || echo "$la"))}" "$_oc_0"
+    fi
     la=$(systemctl show ocs-sync.timer -p LastTriggerUSec --value 2>/dev/null)
-    ns=$(date -d "$nx" +%s 2>/dev/null) || ns=''
     printf -v now '%(%s)T' -1
-    if [[ -n $ns ]]; then
+    if _ocs_timer_next ocs-sync.timer; then
+        ns=$REPLY
         printf '   %-8s %s (in %s min)' next "$(date -d "@$ns" '+%F %T')" $(((ns - now + 59) / 60))
     else
-        printf '   %-8s %s' next "${nx:--}"
+        printf '   %-8s %s' next '-'
     fi
     [[ -n $la && $la != n/a ]] && printf '  %s· last trigger %s%s' "$_oc_d" "$(date -d "$la" +%T 2>/dev/null || echo "$la")" "$_oc_0"
     printf '\n'
