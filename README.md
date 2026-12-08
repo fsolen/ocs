@@ -191,7 +191,7 @@ installs the timer for its own site:
 
 ```bash
 ocs backup etcd set-timer -s ist      # this bastion: clusters in site ist (checks every 10 min, --tick)
-ocs backup etcd status [-s ist]       # per cluster: time, last backup, today's status
+ocs backup etcd status [-s ist]       # per cluster: time, last backup, kept/retention (e.g. 5/30), today's status
 ocs backup etcd -s ist [-e prod]      # manual: all matching clusters, one after another
 ocs backup etcd prod-ist              # manual: single cluster      (shortcuts: ocs etcd backup ..., ocs etcdbackup ...)
 ocs backup etcd prod-ist --with-current-user   # manual: with this shell's login instead of auth/kubeconfig

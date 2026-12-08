@@ -17,7 +17,7 @@ if [ -z "${BASH_VERSION:-}" ] || [ "${BASH_VERSINFO[0]}" -lt 4 ]; then
     return 1 2>/dev/null || exit 1
 fi
 
-OCS_VERSION="0.6.4"
+OCS_VERSION="0.6.5"
 _OCS_WARNED=${_OCS_WARNED:-}
 _OCS_SELF=$(readlink -f -- "${BASH_SOURCE[0]}" 2>/dev/null || printf '%s' "${BASH_SOURCE[0]}")
 _ocs_mtime() { stat -c %Y -- "$1" 2>/dev/null || stat -f %m -- "$1" 2>/dev/null; }
@@ -2430,7 +2430,7 @@ _ocs_backup_unset_timer() {
 }
 
 _ocs_backup_status() { # [-s site]
-    local site='' tsite i last when state w=4 day hm
+    local site='' tsite i last when state w=4 hm kept tries
     [[ ${1:-} == -s || ${1:-} == --site ]] && site=${2:-}
     _ocs_backup_env
     _ocs_backup_timer_site; tsite=$REPLY
@@ -2445,32 +2445,38 @@ _ocs_backup_status() { # [-s site]
     _ocs_load || return 1
     if [[ -n $site ]]; then _ocs_filters '' '' "$site" || return 1; fi
     for i in "${!_OCS_N[@]}"; do ((${#_OCS_N[i]} > w)) && w=${#_OCS_N[i]}; done
-    printf -v day '%(%Y%m%d)T' -1
     printf -v hm '%(%H%M)T' -1
-    printf '%s  %-*s  %-6s  %-6s  %-19s  %s%s\n' "$_oc_d" "$w" NAME SITE BACKUP "LAST BACKUP" TODAY "$_oc_0"
+    # KEPT: backup folders / OCS_BACKUP_KEEP (the folders retention counts; older ones are removed)
+    printf '%s  %-*s  %-6s  %-6s  %-19s  %-7s  %s%s\n' "$_oc_d" "$w" NAME SITE BACKUP "LAST BACKUP" KEPT TODAY "$_oc_0"
     for i in "${!_OCS_N[@]}"; do
-        when=- last=''
+        when=- last='' kept=-
         if [[ -n ${_OCS_R[i]} ]]; then
             _ocs_backup_last "$i"; last=$REPLY
             [[ -n $last ]] && when="${last:0:4}-${last:4:2}-${last:6:2} ${last:9:2}:${last:11:2}:${last:13:2}"
+            _ocs_backup_base "$i"
+            kept=$(cd "$REPLY" 2>/dev/null && ls -1d [0-9]*-[0-9]* 2>/dev/null | wc -l)
+            kept="${kept:-0}/$OCS_BACKUP_KEEP"
         fi
-        _ocs_backup_tries "${_OCS_N[i]}"
+        _ocs_backup_tries "${_OCS_N[i]}"; tries=$REPLY
+        # same rule as the timer (--due), incl. a missed run of yesterday
         if [[ -z ${_OCS_R[i]} ]]; then
             state="${_oc_d}no folder${_oc_0}"
         elif [[ -z ${_OCS_B[i]} ]]; then
             state="${_oc_d}not scheduled (manual only)${_oc_0}"
-        elif [[ ! $last < "$day-${_OCS_B[i]/:/}00" ]]; then
-            state="${_oc_g}✓ done${_oc_0}"
-        elif ((10#$hm < 10#${_OCS_B[i]/:/})); then
-            state="${_oc_c}planned ${_OCS_B[i]}${_oc_0}"
-        elif ((REPLY >= OCS_BACKUP_RETRIES)); then
-            state="${_oc_r}✗ failed ${REPLY}x, gave up for today${_oc_0}"
-        elif ((REPLY)); then
-            state="${_oc_r}✗ failed ${REPLY}x${_oc_0}, retry next run"
+        elif ! _ocs_backup_due "$i"; then
+            if ((10#$hm >= 10#${_OCS_B[i]/:/})); then
+                state="${_oc_g}✓ done${_oc_0}"
+            else
+                state="${_oc_c}planned ${_OCS_B[i]}${_oc_0}"
+            fi
+        elif ((tries >= OCS_BACKUP_RETRIES)); then
+            state="${_oc_r}✗ failed ${tries}x, gave up for today${_oc_0}"
+        elif ((tries)); then
+            state="${_oc_r}✗ failed ${tries}x${_oc_0}, retry next run"
         else
             state="${_oc_y}due, next run${_oc_0}"
         fi
-        printf '  %s%-*s%s  %-6s  %-6s  %-19s  %s\n' "$_oc_b" "$w" "${_OCS_N[i]}" "$_oc_0" "${_OCS_S[i]:--}" "${_OCS_B[i]:--}" "$when" "$state"
+        printf '  %s%-*s%s  %-6s  %-6s  %-19s  %-7s  %s\n' "$_oc_b" "$w" "${_OCS_N[i]}" "$_oc_0" "${_OCS_S[i]:--}" "${_OCS_B[i]:--}" "$when" "$kept" "$state"
     done
 }
 
