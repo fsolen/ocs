@@ -96,12 +96,12 @@ check_clients() {
     if [[ -n $oc ]]; then
         # a broken / foreign binary must not stop the installer (set -e, pipefail)
         v=$({ "$oc" version --client 2>/dev/null || true; } | sed -n 's/^Client Version: *//p' | head -1)
-        ok "oc ${v:-?} ($oc)"
+        ok "oc ${v:-?} ($(readlink -f "$oc" 2>/dev/null || echo "$oc"))"
     fi
     if [[ -n $kc ]]; then
         # a broken / foreign binary must not stop the installer (set -e, pipefail)
         v=$({ "$kc" version --client 2>/dev/null || true; } | sed -n 's/^Client Version: *//p' | head -1)
-        ok "kubectl ${v:-?} ($kc)"
+        ok "kubectl ${v:-?} ($(readlink -f "$kc" 2>/dev/null || echo "$kc"))"
     fi
     ((${#cl[@]})) && ok "per-cluster clients in $ROOT_DIR/tools: ${cl[*]}"
     if [[ -z $oc && -z $kc ]]; then
@@ -190,8 +190,10 @@ check_tools
 check_clients
 bash -n "$SRC_DIR/ocs.sh" || die "syntax error in $SRC_DIR/ocs.sh"
 new_ver=$(sed -n 's/^OCS_VERSION="\(.*\)"/\1/p' "$SRC_DIR/ocs.sh")
-old_ver=''
+old_ver='' old_auto=0
 [[ -r $LIB ]] && old_ver=$(sed -n 's/^OCS_VERSION="\(.*\)"/\1/p' "$LIB")
+# the installed library reloads itself in running shells when it has the mtime check (ocs() → _ocs_reload)
+[[ -r $LIB ]] && grep -q '_OCS_SELF_MTIME' "$LIB" && old_auto=1
 
 # library: atomic replace, so running shells see the new mtime and auto-reload
 install -d -m 0755 "$LIB_DIR" "$(dirname "$BIN")"
@@ -233,6 +235,16 @@ else
 fi
 
 # ------------------------------------------------- cluster folders (system) ---
+# "ok" line for an installed timer, a warning when systemd does not run it
+timer_state() { # unit message
+    local st
+    if [[ -d /run/systemd/system ]]; then
+        st=$(systemctl is-active "$1.timer" 2>/dev/null || true)
+        [[ $st == active ]] || { warn "$2: timer ${st:-unknown} (systemctl enable --now $1.timer)"; return 0; }
+    fi
+    ok "$2"
+}
+
 group_members() { { getent group "$1" 2>/dev/null || grep "^$1:" /etc/group; } | head -1 | cut -d: -f4; }
 
 if [[ $MODE == system ]]; then
@@ -240,11 +252,15 @@ if [[ $MODE == system ]]; then
     # the person running the installer (sudo user, else the login user) joins the group
     me=${SUDO_USER:-$(logname 2>/dev/null || true)}
     [[ $me == root ]] && me=''
+    in_group() { id -nG "$1" 2>/dev/null | tr ' ' '\n' | grep -qxF "$GROUP"; }
+    was_member=0
+    [[ -n $me ]] && in_group "$me" && was_member=1
     OCS_ROOT=$ROOT_DIR OCS_GROUP=$GROUP "$LIB" root-setup "$me" || die "could not prepare $ROOT_DIR"
     ok "group $GROUP: $(group_members "$GROUP")"
-    if [[ -n $me ]] && ! id -nG "$me" 2>/dev/null | tr ' ' '\n' | grep -qxF "$GROUP"; then
+    if [[ -n $me ]] && ! in_group "$me"; then
         warn "$me could not be added to $GROUP"
-    elif [[ -n $me ]]; then
+    elif [[ -n $me ]] && ((!was_member)); then
+        # only right after joining: shells opened before do not have the group yet
         JOIN_HINT="  $me: activate the group in open shells with ${B}newgrp $GROUP${Z} (or ocs join), or log in again"
     fi
 
@@ -291,9 +307,16 @@ ENVEOF
         systemctl daemon-reload >/dev/null 2>&1 || true
         fix "removed the old all-cluster etcd backup timer: schedule per site with  ocs backup etcd set-timer -s <site>"
     elif [[ -f $UNIT_DIR/ocs-etcd-backup.service ]]; then
-        ok "etcd backup timer: site $(sed -n 's/^ExecStart=.* -s \([^ ]*\).*/\1/p' "$UNIT_DIR/ocs-etcd-backup.service")"
+        timer_state ocs-etcd-backup "etcd backup timer: site $(sed -n 's/^ExecStart=.* -s \([^ ]*\).*/\1/p' "$UNIT_DIR/ocs-etcd-backup.service")"
     else
         ok "etcd backup timer not set on this bastion (ocs backup etcd set-timer -s <site>)"
+    fi
+    if [[ -f $UNIT_DIR/ocs-sync.timer ]]; then
+        peer=$(sed -n 's/^OCS_SYNC_PEER=//p' /etc/ocs/sync.env 2>/dev/null | tr -d "\"'")
+        iv=$(sed -n 's/^OCS_SYNC_INTERVAL=//p' /etc/ocs/sync.env 2>/dev/null | tr -d "\"'")
+        timer_state ocs-sync "sync timer: peer ${peer:-?}, every ${iv:-?} min"
+    else
+        ok "sync not set up on this bastion (ocs sync setup <peer>)"
     fi
 fi
 
@@ -339,11 +362,14 @@ hash -r 2>/dev/null || true
 installed=$("$BIN" version 2>/dev/null | head -1 || true)
 [[ $installed == "ocs $new_ver"* ]] || warn "'$BIN version' returned: ${installed:-nothing}"
 
-cat <<EOF
-
-${B}ocs v$new_ver installed ($MODE)${Z}
-  Shells that already run ocs >= 0.1.0 update themselves on the next ${B}ocs${Z} command.
-  Shells still running an older version need one reload:
-      ${B}source $LIB${Z}      ${D}(or open a new shell / exec bash -l)${Z}
-EOF
+printf '\n%s\n' "${B}ocs v$new_ver installed ($MODE)${Z}"
+if [[ -z $old_ver ]]; then
+    printf '  Start using it in a new shell, or in this one: %s\n' "${B}source $LIB${Z}"
+elif ((old_auto)); then
+    # the library file was replaced (new mtime): running shells reload it even when the version is the same
+    printf '  Running shells load it by themselves on their next %s command.\n' "${B}ocs${Z}"
+else
+    printf '  Running shells still use v%s (no self-update in that version): reload them once with\n' "${old_ver:-?}"
+    printf '      %s      %s\n' "${B}source $LIB${Z}" "${D}(or open a new shell / exec bash -l)${Z}"
+fi
 if [[ -n ${JOIN_HINT:-} ]]; then printf '%s\n' "$JOIN_HINT"; fi
