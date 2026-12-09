@@ -571,7 +571,7 @@ _ocs_menu() {
 
 _ocs_pick_cluster() { # query -> REPLY index
     local i items=() preview='' _OCS_PICK_HDR=''
-    _OCS_ST=()
+    _OCS_ST=() _OCS_VER=()
     if [[ $OCS_PICK_STATUS == 1 ]]; then
         [[ -t 2 ]] && printf '%s⎈ checking %s clusters…%s\r' "$_oc_d" "${#_OCS_N[@]}" "$_oc_0" >&2
         _ocs_probe "$OCS_PICK_TIMEOUT"
@@ -584,11 +584,11 @@ _ocs_pick_cluster() { # query -> REPLY index
         _ocs_src_kc "$i"; local kc="$_OCS_SRC $REPLY"
         [[ $_OCS_SRC == none ]] && kc='none (ocs login)'
         _ocs_line "$i" "${_OCS_ST[i]:-}"
-        items+=("$i"$'\t'"$_L_PRE"$'\t'"$_L_NAME"$'\t'"$_L_POST"$'\t'"${_OCS_A[i]}"$'\t'"$kc")
+        items+=("$i"$'\t'"$_L_PRE"$'\t'"$_L_NAME"$'\t'"$_L_POST"$'\t'"${_OCS_A[i]}"$'\t'"$kc"$'\t'"${_OCS_VER[i]:--}")
     done
     _ocs_hdr "$((${#_OCS_ST[@]} > 0))"
     _OCS_PICK_HDR=$REPLY
-    preview='printf "API         : %s\nCredentials : %s\nreadyz      : " {5} {6}; '
+    preview='printf "API         : %s\nCredentials : %s\nVersion     : %s\nreadyz      : " {5} {6} {7}; '
     preview+='curl -sk -m 2 {5}/readyz 2>/dev/null || echo unreachable'
     local cur=''
     [[ -n ${OCS_CLUSTER:-} ]] && _ocs_find "$OCS_CLUSTER" && cur=$REPLY
@@ -1034,9 +1034,23 @@ _ocs_cell() { # http-code width
     esac
 }
 
+# short cluster version for the tables: x.y.z, plus "okd" / "rc" / "ec" / "fc" when it is one
+# (4.20.0-okd-scos.17 -> "4.20.0 okd", 4.12.0-0.okd-2023-04-01-051724 -> "4.12.0 okd", 4.16.0-rc.3 -> "4.16.0 rc")
+_ocs_ver_short() { # version -> REPLY
+    local v=$1 tag=''
+    [[ $v =~ ^([0-9]+\.[0-9]+\.[0-9]+) ]] || { REPLY=${v:0:10}; return; }
+    case ${v,,} in
+        *okd*) tag=okd ;;
+        *-rc.* | *-rc) tag=rc ;;
+        *-ec.* | *-ec) tag=ec ;;
+        *-fc.* | *-fc) tag='fc' ;;
+    esac
+    REPLY=${BASH_REMATCH[1]}${tag:+ $tag}
+}
+
 _ocs_probe() { # timeout
     local t=$1 i tmp code ocode who ver src api_s oauth_s auth_s oldint intr=0 rc
-    _OCS_ST=()
+    _OCS_ST=() _OCS_VER=()
     command -v curl >/dev/null 2>&1 || return 1
     tmp=$(mktemp -d) || return 1
     oldint=$(trap -p INT)
@@ -1090,7 +1104,9 @@ _ocs_probe() { # timeout
         else
             printf -v auth_s '%s%-22s%s' "$_oc_d" "-" "$_oc_0"
         fi
-        _OCS_ST[i]="$api_s  $oauth_s  $auth_s  ${_oc_m}$(printf '%-8s' "${ver:--}")${_oc_0}"
+        _OCS_VER[i]=$ver
+        _ocs_ver_short "${ver:--}"
+        _OCS_ST[i]="$api_s  $oauth_s  $auth_s  ${_oc_m}$(printf '%-10.10s' "$REPLY")${_oc_0}"
     done
     rm -rf -- "$tmp"
 }
@@ -1099,7 +1115,7 @@ _ocs_probe() { # timeout
 _ocs_hdr() { # 0: plain | 1: status columns | ls: credentials
     local cells='' site='' desc=DESCRIPTION
     case ${1:-0} in
-        1) printf -v cells '%-9s  %-9s  %-22s  %-8s  ' API:6443 OAUTH:443 USER VERSION ;;
+        1) printf -v cells '%-9s  %-9s  %-22s  %-10s  ' API:6443 OAUTH:443 USER VERSION ;;
         ls) printf -v cells '%-9s  ' CREDS ;;
     esac
     ((_OCS_SW)) && printf -v site '%-*s  ' "$_OCS_SW" SITE
